@@ -416,7 +416,11 @@ priv fn native_check_finish(status: AsmFinish) fails { NativeGap } {
 /// Body views borrow the caller-owned module, including stubs. Never clone
 /// a function to satisfy the mutable assembler's borrowing discipline.
 priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: LlvmTarget, program: Option<NativeProgram>) -> ObjImage fails { NativeGap } {
-    let c = NativeCode { on, memo: abi_memo_at(m, .B64) }
+    let prof = target_profile(on)
+    if prof.arch is TargetArch.Mips32 {
+        return lower_mips32_image_for(m, defs, syms, prof.mips_features(), prof.os_tag().to_i32())?
+    }
+    let c = NativeCode { on, memo: abi_memo_at(m, target_ptr_width(on)) }
     let entries: Vec<Label> = []
     for _ in m.functions { entries.push(c.label()) }
     let target: Arm64Target = if on is .Aarch64MacOs { .AppleArm64 } else { .Aapcs64 }

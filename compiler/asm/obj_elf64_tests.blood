@@ -41,6 +41,7 @@ priv fn elf64_reloc_type(target: ObjTarget, kind: RelocKind) -> Option<u32> {
             RelocKind.Jump26 => .None,
             RelocKind.Page21 => .None,
             RelocKind.PageOff12 => .None,
+            RelocKind.Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => .None,
         },
         ObjTarget.Aarch64 => match kind {
             RelocKind.Pc32 => .None,
@@ -50,7 +51,9 @@ priv fn elf64_reloc_type(target: ObjTarget, kind: RelocKind) -> Option<u32> {
             RelocKind.Jump26 => .Some(R_AARCH64_JUMP26),
             RelocKind.Page21 => .Some(R_AARCH64_ADR_PREL_PG_HI21),
             RelocKind.PageOff12 => .Some(R_AARCH64_ADD_ABS_LO12_NC),
+            RelocKind.Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => .None,
         },
+        ObjTarget.Mips32 => .None,
     }
 }
 
@@ -95,7 +98,7 @@ priv fn elf64_write_header(mut out: Vec<u8>, target: ObjTarget, shoff: u64, sect
     out.push(0)
     binfmt.push_zeros(mut out, 8)
     out.push_u16_le(binfmt.ET_REL)
-    let machine: u16 = match target { ObjTarget.X86_64 => binfmt.EM_X86_64, ObjTarget.Aarch64 => binfmt.EM_AARCH64 }
+    let machine: u16 = match target { ObjTarget.X86_64 => binfmt.EM_X86_64, ObjTarget.Aarch64 => binfmt.EM_AARCH64, ObjTarget.Mips32 => 8u16 }
     out.push_u16_le(machine)
     out.push_u32_le(1)
     out.push_u64_le(0)

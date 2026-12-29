@@ -9,7 +9,7 @@ namespace compiler
 
 /// The instruction set an object targets.
 @derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
-pub enum ObjTarget { X86_64, Aarch64 }
+pub enum ObjTarget { X86_64, Aarch64, Mips32 }
 
 /// One of the two sections an image carries.
 @derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
@@ -31,10 +31,11 @@ pub struct ObjSymDef {
 /// The link-time fixups the encoders record, one spelling per machine-level field.
 ///
 /// `Pc32` is a 4-byte PC-relative field, `Plt32` the call form a linker may route through a PLT,
-/// `Branch26`/`Jump26` an AArch64 `bl`/`b`, `Page21`/`PageOff12` the `adrp`/`add` pair, and
-/// `Abs64` an eight-byte absolute address.
+/// `Branch26`/`Jump26` an AArch64 `bl`/`b`, `Page21`/`PageOff12` the `adrp`/`add` pair,
+/// `Abs64` an eight-byte absolute address, and `Mips32`/`Mips26`/`MipsHi16`/`MipsLo16` the
+/// PRX-compatible MIPS32 ELF32 relocations (`R_MIPS_32`, `R_MIPS_26`, paired `HI16`/`LO16`).
 @derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
-pub enum RelocKind { Pc32, Plt32, Abs64, Branch26, Jump26, Page21, PageOff12, GotPcRel }
+pub enum RelocKind { Pc32, Plt32, Abs64, Branch26, Jump26, Page21, PageOff12, GotPcRel, Mips32, Mips26, MipsHi16, MipsLo16 }
 
 /// One field waiting for the linker: where it is, which symbol fills it, and the addend the
 /// ELF `S + A - P` rule applies.
@@ -109,6 +110,7 @@ pub fn reloc_width(kind: RelocKind) -> u64 {
         RelocKind.Jump26 => 4,
         RelocKind.Page21 => 4,
         RelocKind.PageOff12 => 4,
+        RelocKind.Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => 4,
     }
 }
 

@@ -1,0 +1,790 @@
+/// Native MIPS32 / Allegrex machine-code encoder (strictly OS-agnostic).
+///
+/// Mirrors `x64.blood` and `arm64.blood`: typed 32-bit GPRs (`$zero`–`$ra`), single-precision
+/// COP1 FPRs (`$f0`–`$f31`), O32 ABI register tables, local labels with branch backpatching,
+/// safe `nop` branch delay-slot filling, and optional Allegrex extensions gated on `MipsFeatures`.
+namespace compiler
+
+/// One of the thirty-two 32-bit general-purpose MIPS registers (`$0`–`$31`).
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum MipsReg {
+    Zero, At, V0, V1, A0, A1, A2, A3,
+    T0, T1, T2, T3, T4, T5, T6, T7,
+    S0, S1, S2, S3, S4, S5, S6, S7,
+    T8, T9, K0, K1, Gp, Sp, Fp, Ra,
+}
+
+/// The 5-bit register number (`0..31`) of `r`.
+pub fn MipsReg.code(r: MipsReg) -> u32 {
+    match r {
+        MipsReg.Zero => 0u32,  MipsReg.At => 1u32,   MipsReg.V0 => 2u32,   MipsReg.V1 => 3u32,
+        MipsReg.A0 => 4u32,    MipsReg.A1 => 5u32,   MipsReg.A2 => 6u32,   MipsReg.A3 => 7u32,
+        MipsReg.T0 => 8u32,    MipsReg.T1 => 9u32,   MipsReg.T2 => 10u32,  MipsReg.T3 => 11u32,
+        MipsReg.T4 => 12u32,   MipsReg.T5 => 13u32,  MipsReg.T6 => 14u32,  MipsReg.T7 => 15u32,
+        MipsReg.S0 => 16u32,   MipsReg.S1 => 17u32,  MipsReg.S2 => 18u32,  MipsReg.S3 => 19u32,
+        MipsReg.S4 => 20u32,   MipsReg.S5 => 21u32,  MipsReg.S6 => 22u32,  MipsReg.S7 => 23u32,
+        MipsReg.T8 => 24u32,   MipsReg.T9 => 25u32,  MipsReg.K0 => 26u32,  MipsReg.K1 => 27u32,
+        MipsReg.Gp => 28u32,   MipsReg.Sp => 29u32,  MipsReg.Fp => 30u32,  MipsReg.Ra => 31u32,
+    }
+}
+
+/// One of the thirty-two single-precision COP1 floating-point registers (`$f0`–`$f31`).
+/// Allegrex COP1 is single-precision (`f32`) only; `f64` lowers to soft-float `libgcc` libcalls.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum MipsFpr {
+    F0, F1, F2, F3, F4, F5, F6, F7,
+    F8, F9, F10, F11, F12, F13, F14, F15,
+    F16, F17, F18, F19, F20, F21, F22, F23,
+    F24, F25, F26, F27, F28, F29, F30, F31,
+}
+
+/// The 5-bit register number (`0..31`) of single-precision FPR `f`.
+pub fn MipsFpr.code(f: MipsFpr) -> u32 {
+    match f {
+        MipsFpr.F0 => 0u32,   MipsFpr.F1 => 1u32,   MipsFpr.F2 => 2u32,   MipsFpr.F3 => 3u32,
+        MipsFpr.F4 => 4u32,   MipsFpr.F5 => 5u32,   MipsFpr.F6 => 6u32,   MipsFpr.F7 => 7u32,
+        MipsFpr.F8 => 8u32,   MipsFpr.F9 => 9u32,   MipsFpr.F10 => 10u32, MipsFpr.F11 => 11u32,
+        MipsFpr.F12 => 12u32, MipsFpr.F13 => 13u32, MipsFpr.F14 => 14u32, MipsFpr.F15 => 15u32,
+        MipsFpr.F16 => 16u32, MipsFpr.F17 => 17u32, MipsFpr.F18 => 18u32, MipsFpr.F19 => 19u32,
+        MipsFpr.F20 => 20u32, MipsFpr.F21 => 21u32, MipsFpr.F22 => 22u32, MipsFpr.F23 => 23u32,
+        MipsFpr.F24 => 24u32, MipsFpr.F25 => 25u32, MipsFpr.F26 => 26u32, MipsFpr.F27 => 27u32,
+        MipsFpr.F28 => 28u32, MipsFpr.F29 => 29u32, MipsFpr.F30 => 30u32, MipsFpr.F31 => 31u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// O32 calling convention tables
+// ---------------------------------------------------------------------------
+
+/// Caller-reserved argument home area on the stack (4 words = 16 bytes) at every O32 call site.
+pub const MIPS_O32_ARG_HOME_BYTES: u64 = 16u64
+
+/// Required stack pointer alignment (`$sp % 8 == 0`) at every O32 call site.
+pub const MIPS_O32_STACK_ALIGN: u64 = 8u64
+
+/// O32 integer/pointer argument registers (`$a0`–`$a3`).
+pub const MIPS_O32_ARG_GPRS: [MipsReg; 4] = [MipsReg.A0, MipsReg.A1, MipsReg.A2, MipsReg.A3]
+
+/// O32 single-precision floating-point argument registers (`$f12`, `$f14`).
+pub const MIPS_O32_ARG_FPRS: [MipsFpr; 2] = [MipsFpr.F12, MipsFpr.F14]
+
+/// O32 callee-saved GPRs (`$s0`–`$s7`, `$fp`, `$ra`).
+pub const MIPS_O32_CALLEE_SAVED_GPRS: [MipsReg; 10] = [
+    MipsReg.S0, MipsReg.S1, MipsReg.S2, MipsReg.S3,
+    MipsReg.S4, MipsReg.S5, MipsReg.S6, MipsReg.S7,
+    MipsReg.Fp, MipsReg.Ra,
+]
+
+/// O32 callee-saved COP1 single-float registers (`$f20`, `$f22`, `$f24`, `$f26`, `$f28`, `$f30`).
+pub const MIPS_O32_CALLEE_SAVED_FPRS: [MipsFpr; 6] = [
+    MipsFpr.F20, MipsFpr.F22, MipsFpr.F24, MipsFpr.F26, MipsFpr.F28, MipsFpr.F30,
+]
+
+// ---------------------------------------------------------------------------
+// Assembler state & label management
+// ---------------------------------------------------------------------------
+
+/// One unresolved 16-bit PC-relative branch (`beq`, `bne`, etc.): byte offset of the instruction
+/// word and the local label it branches to.
+@derive(Copy)
+priv struct MipsBranchFixup {
+    priv at: u64
+    priv label: Label
+}
+
+/// Whole MIPS32 relocatable image under construction, parameterized purely by [[MipsFeatures]].
+pub struct Mips32Asm {
+    pub features: MipsFeatures
+    pub code: Vec<u8>
+    pub consts: Vec<u8>
+    priv labels: Vec<Option<u64>>
+    priv fixups: Vec<MipsBranchFixup>
+    pub symbols: Vec<ObjSymDef>
+    pub relocs: Vec<RelocSite>
+    priv finished: bool
+}
+
+/// Create an empty `Mips32Asm` builder for `features`.
+pub fn mips32_new_for(features: MipsFeatures) -> Mips32Asm {
+    Mips32Asm {
+        features,
+        code: [],
+        consts: [],
+        labels: [],
+        fixups: [],
+        symbols: [],
+        relocs: [],
+        finished: false,
+    }
+}
+
+/// Create an empty `Mips32Asm` builder for generic MIPS32r2 O32.
+pub fn mips32_new() -> Mips32Asm {
+    mips32_new_for(MIPS_FEATURES_GENERIC)
+}
+
+/// Allocate an unbound local label.
+pub fn mips_label(mut a: Mips32Asm) -> Label {
+    let id = a.labels.len().to_u32()
+    a.labels.push(.None)
+    Label { raw: id }
+}
+
+/// Bind `l` to the current `.text` offset.
+pub fn mips_bind(mut a: Mips32Asm, l: Label) {
+    a.labels[l.raw.to_u64()] = .Some(a.code.len())
+}
+
+/// Define a `.text` symbol at the current offset.
+pub fn mips_define_sym(mut a: Mips32Asm, name: str, kind: ObjSymKind) {
+    a.symbols.push(ObjSymDef { name: name.clone(), kind, section: ObjSection.Text, at: a.code.len() })
+}
+
+// ---------------------------------------------------------------------------
+// Raw instruction format encoders (little-endian 32-bit words)
+// ---------------------------------------------------------------------------
+
+priv fn mips_emit_word(mut a: Mips32Asm, word: u32) {
+    a.code.push_u32_le(word)
+}
+
+priv fn mips_r(op: u32, rs: u32, rt: u32, rd: u32, shamt: u32, funct: u32) -> u32 {
+    ((op & 0x3Fu32) << 26u32)
+        | ((rs & 0x1Fu32) << 21u32)
+        | ((rt & 0x1Fu32) << 16u32)
+        | ((rd & 0x1Fu32) << 11u32)
+        | ((shamt & 0x1Fu32) << 6u32)
+        | (funct & 0x3Fu32)
+}
+
+priv fn mips_i(op: u32, rs: u32, rt: u32, imm: u32) -> u32 {
+    ((op & 0x3Fu32) << 26u32)
+        | ((rs & 0x1Fu32) << 21u32)
+        | ((rt & 0x1Fu32) << 16u32)
+        | (imm & 0xFFFFu32)
+}
+
+priv fn mips_j(op: u32, target: u32) -> u32 {
+    ((op & 0x3Fu32) << 26u32) | (target & 0x03FF_FFFFu32)
+}
+
+// ---------------------------------------------------------------------------
+// Core MIPS32 instructions (Allegrex-safe)
+// ---------------------------------------------------------------------------
+
+/// `nop` (`sll $zero, $zero, 0`, `0x00000000`).
+pub fn mips_nop(mut a: Mips32Asm) { mips_emit_word(mut a, 0u32) }
+
+/// `addiu rt, rs, imm16`
+pub fn mips_addiu(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, imm: i16) {
+    mips_emit_word(mut a, mips_i(0x09u32, rs.code(), rt.code(), imm.to_i32().to_u32()))
+}
+
+/// `addu rd, rs, rt`
+pub fn mips_addu(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x21u32))
+}
+
+/// `subu rd, rs, rt`
+pub fn mips_subu(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x23u32))
+}
+
+/// `lui rt, imm16`
+pub fn mips_lui(mut a: Mips32Asm, rt: MipsReg, imm: u16) {
+    mips_emit_word(mut a, mips_i(0x0Fu32, 0u32, rt.code(), imm.to_u32()))
+}
+
+/// `ori rt, rs, imm16`
+pub fn mips_ori(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, imm: u16) {
+    mips_emit_word(mut a, mips_i(0x0Du32, rs.code(), rt.code(), imm.to_u32()))
+}
+
+/// `andi rt, rs, imm16`
+pub fn mips_andi(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, imm: u16) {
+    mips_emit_word(mut a, mips_i(0x0Cu32, rs.code(), rt.code(), imm.to_u32()))
+}
+
+/// `xori rt, rs, imm16`
+pub fn mips_xori(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, imm: u16) {
+    mips_emit_word(mut a, mips_i(0x0Eu32, rs.code(), rt.code(), imm.to_u32()))
+}
+
+/// `or rd, rs, rt`
+pub fn mips_or(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x25u32))
+}
+
+/// `and rd, rs, rt`
+pub fn mips_and(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x24u32))
+}
+
+/// `xor rd, rs, rt`
+pub fn mips_xor(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x26u32))
+}
+
+/// `nor rd, rs, rt`
+pub fn mips_nor(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x27u32))
+}
+
+/// `slti rt, rs, imm16`
+pub fn mips_slti(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, imm: i16) {
+    mips_emit_word(mut a, mips_i(0x0Au32, rs.code(), rt.code(), imm.to_i32().to_u32()))
+}
+
+/// `move rd, rs` (`addu rd, rs, $zero`).
+pub fn mips_move(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg) {
+    mips_addu(mut a, rd, rs, MipsReg.Zero)
+}
+
+/// `sll rd, rt, sa`
+pub fn mips_sll(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, sa: u8) {
+    mips_emit_word(mut a, mips_r(0x00u32, 0u32, rt.code(), rd.code(), sa.to_u32(), 0x00u32))
+}
+
+/// `srl rd, rt, sa`
+pub fn mips_srl(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, sa: u8) {
+    mips_emit_word(mut a, mips_r(0x00u32, 0u32, rt.code(), rd.code(), sa.to_u32(), 0x02u32))
+}
+
+/// `sra rd, rt, sa`
+pub fn mips_sra(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, sa: u8) {
+    mips_emit_word(mut a, mips_r(0x00u32, 0u32, rt.code(), rd.code(), sa.to_u32(), 0x03u32))
+}
+
+/// `sllv rd, rt, rs` (`rd = rt << (rs & 31)`)
+pub fn mips_sllv(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x04u32))
+}
+
+/// `srlv rd, rt, rs` (`rd = rt >>u (rs & 31)`)
+pub fn mips_srlv(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x06u32))
+}
+
+/// `srav rd, rt, rs` (`rd = rt >>s (rs & 31)`)
+pub fn mips_srav(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x07u32))
+}
+
+/// `sltiu rt, rs, imm16`
+pub fn mips_sltiu(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, imm: i16) {
+    mips_emit_word(mut a, mips_i(0x0Bu32, rs.code(), rt.code(), imm.to_i32().to_u32()))
+}
+
+/// `div rs, rt` (signed 32-bit divide: quotient in LO, remainder in HI)
+pub fn mips_div(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x1Au32))
+}
+
+/// `divu rs, rt` (unsigned 32-bit divide: quotient in LO, remainder in HI)
+pub fn mips_divu(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x1Bu32))
+}
+
+/// Unconditional local branch (`beq $zero, $zero, target` + `nop` delay slot).
+pub fn mips_b(mut a: Mips32Asm, target: Label) {
+    mips_beq(mut a, MipsReg.Zero, MipsReg.Zero, target)
+}
+
+/// `slt rd, rs, rt`
+pub fn mips_slt(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x2Au32))
+}
+
+/// `sltu rd, rs, rt`
+pub fn mips_sltu(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x2Bu32))
+}
+
+/// `lw rt, offset(base)`
+pub fn mips_lw(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x23u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `sw rt, offset(base)`
+pub fn mips_sw(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x2Bu32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `lb rt, offset(base)`
+pub fn mips_lb(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x20u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `lbu rt, offset(base)`
+pub fn mips_lbu(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x24u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `lh rt, offset(base)`
+pub fn mips_lh(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x21u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `lhu rt, offset(base)`
+pub fn mips_lhu(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x25u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `sb rt, offset(base)`
+pub fn mips_sb(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x28u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `sh rt, offset(base)`
+pub fn mips_sh(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x29u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `lwl rt, offset(base)` (unaligned word load left, opcode `0x22`).
+pub fn mips_lwl(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x22u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `lwr rt, offset(base)` (unaligned word load right, opcode `0x26`).
+pub fn mips_lwr(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x26u32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `swl rt, offset(base)` (unaligned word store left, opcode `0x2A`).
+pub fn mips_swl(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x2Au32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// `swr rt, offset(base)` (unaligned word store right, opcode `0x2E`).
+pub fn mips_swr(mut a: Mips32Asm, rt: MipsReg, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x2Eu32, base.code(), rt.code(), offset.to_i32().to_u32()))
+}
+
+/// Generic MIPS32 3-operand `mul rd, rs, rt` (`SPECIAL2 0x02`).
+/// Forbidden on Allegrex (`!a.subtarget.has_3op_mul`); guarded by precondition.
+pub fn mips_mul3(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) requires a.features.has_3op_mul {
+    mips_emit_word(mut a, mips_r(0x1Cu32, rs.code(), rt.code(), rd.code(), 0u32, 0x02u32))
+}
+
+/// `mult rs, rt` (used whenever `!a.subtarget.has_3op_mul`, including Allegrex).
+pub fn mips_mult(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x18u32))
+}
+
+/// `multu rs, rt`
+pub fn mips_multu(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x19u32))
+}
+
+/// `mflo rd`
+pub fn mips_mflo(mut a: Mips32Asm, rd: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, 0u32, 0u32, rd.code(), 0u32, 0x12u32))
+}
+
+/// `mfhi rd`
+pub fn mips_mfhi(mut a: Mips32Asm, rd: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, 0u32, 0u32, rd.code(), 0u32, 0x10u32))
+}
+
+/// `jal sym` followed by a safe `nop` delay slot, emitting an `R_MIPS_26` relocation.
+pub fn mips_jal_sym(mut a: Mips32Asm, sym: str) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_j(0x03u32, 0u32))
+    a.relocs.push(RelocSite {
+        section: ObjSection.Text,
+        at,
+        symbol: sym.clone(),
+        kind: RelocKind.Mips26,
+        addend: 0i64,
+    })
+    mips_nop(mut a)
+}
+
+/// `jr rs` followed by a safe `nop` delay slot.
+pub fn mips_jr(mut a: Mips32Asm, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), 0u32, 0u32, 0u32, 0x08u32))
+    mips_nop(mut a)
+}
+
+/// `beq rs, rt, label` followed by a safe `nop` delay slot.
+pub fn mips_beq(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x04u32, rs.code(), rt.code(), 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+/// `bne rs, rt, label` followed by a safe `nop` delay slot.
+pub fn mips_bne(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x05u32, rs.code(), rt.code(), 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+/// `blez rs, label` (`op = 0x06`, `rt = 0`) + `nop` delay slot.
+pub fn mips_blez(mut a: Mips32Asm, rs: MipsReg, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x06u32, rs.code(), 0u32, 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+/// `bgtz rs, label` (`op = 0x07`, `rt = 0`) + `nop` delay slot.
+pub fn mips_bgtz(mut a: Mips32Asm, rs: MipsReg, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x07u32, rs.code(), 0u32, 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+/// `bltz rs, label` (`REGIMM 0x01`, `rt = 0x00`) + `nop` delay slot.
+pub fn mips_bltz(mut a: Mips32Asm, rs: MipsReg, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x01u32, rs.code(), 0x00u32, 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+/// `bgez rs, label` (`REGIMM 0x01`, `rt = 0x01`) + `nop` delay slot.
+pub fn mips_bgez(mut a: Mips32Asm, rs: MipsReg, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x01u32, rs.code(), 0x01u32, 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+/// `j sym` (`op = 0x02`) + `nop` delay slot, emitting an `R_MIPS_26` relocation.
+pub fn mips_j_sym(mut a: Mips32Asm, sym: str) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_j(0x02u32, 0u32))
+    a.relocs.push(RelocSite {
+        section: ObjSection.Text,
+        at,
+        symbol: sym.clone(),
+        kind: RelocKind.Mips26,
+        addend: 0i64,
+    })
+    mips_nop(mut a)
+}
+
+/// `jalr rd, rs` (`SPECIAL 0x09`) + `nop` delay slot.
+pub fn mips_jalr(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), 0u32, rd.code(), 0u32, 0x09u32))
+    mips_nop(mut a)
+}
+
+/// `sync` memory barrier (`0x0000_000F`).
+pub fn mips_sync(mut a: Mips32Asm) {
+    mips_emit_word(mut a, 0x0000_000Fu32)
+}
+
+/// Define a 4-byte-aligned `.rodata` symbol with `bytes`.
+pub fn mips_define_rodata(mut a: Mips32Asm, name: str, bytes: [u8], kind: ObjSymKind = ObjSymKind.Local) {
+    while (a.consts.len() & 3u64) != 0u64 { a.consts.push(0u8) }
+    let at = a.consts.len()
+    a.consts.push_bytes(bytes)
+    a.symbols.push(ObjSymDef { name: name.clone(), kind, section: ObjSection.Rodata, at })
+}
+
+/// Materialize any 32-bit immediate into `rd` (`addiu` / `ori` / `lui`+`ori`).
+pub fn mips_li32(mut a: Mips32Asm, rd: MipsReg, val: i32) {
+    if val >= -32768i32 && val <= 32767i32 {
+        mips_addiu(mut a, rd, MipsReg.Zero, val.to_i16())
+        return
+    }
+    let u = val.to_u32()
+    if u <= 0xFFFFu32 {
+        mips_ori(mut a, rd, MipsReg.Zero, u.to_u16())
+        return
+    }
+    let hi = ((u >> 16u32) & 0xFFFFu32).to_u16()
+    let lo = (u & 0xFFFFu32).to_u16()
+    mips_lui(mut a, rd, hi)
+    if lo != 0u16 {
+        mips_ori(mut a, rd, rd, lo)
+    }
+}
+
+/// Materialize a symbol address into `rd` using strictly paired `lui` (`R_MIPS_HI16`) +
+/// `addiu` (`R_MIPS_LO16`). Never uses `$gp`-relative relocations.
+pub fn mips_la_sym(mut a: Mips32Asm, rd: MipsReg, sym: str) {
+    let hi_at = a.code.len()
+    mips_lui(mut a, rd, 0u16)
+    a.relocs.push(RelocSite {
+        section: ObjSection.Text,
+        at: hi_at,
+        symbol: sym.clone(),
+        kind: RelocKind.MipsHi16,
+        addend: 0i64,
+    })
+    let lo_at = a.code.len()
+    mips_addiu(mut a, rd, rd, 0i16)
+    a.relocs.push(RelocSite {
+        section: ObjSection.Text,
+        at: lo_at,
+        symbol: sym.clone(),
+        kind: RelocKind.MipsLo16,
+        addend: 0i64,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Single-precision COP1 FPU instructions (f32 only; NO double-precision ops)
+// ---------------------------------------------------------------------------
+
+/// `lwc1 ft, offset(base)`
+pub fn mips_lwc1(mut a: Mips32Asm, ft: MipsFpr, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x31u32, base.code(), ft.code(), offset.to_i32().to_u32()))
+}
+
+/// `swc1 ft, offset(base)`
+pub fn mips_swc1(mut a: Mips32Asm, ft: MipsFpr, offset: i16, base: MipsReg) {
+    mips_emit_word(mut a, mips_i(0x39u32, base.code(), ft.code(), offset.to_i32().to_u32()))
+}
+
+/// `mfc1 rt, fs`
+pub fn mips_mfc1(mut a: Mips32Asm, rt: MipsReg, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x00u32, rt.code(), fs.code(), 0u32, 0x00u32))
+}
+
+/// `mtc1 rt, fs`
+pub fn mips_mtc1(mut a: Mips32Asm, rt: MipsReg, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x04u32, rt.code(), fs.code(), 0u32, 0x00u32))
+}
+
+/// `add.s fd, fs, ft` (`fmt = 16`, `funct = 0x00`).
+pub fn mips_add_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr, ft: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, ft.code(), fs.code(), fd.code(), 0x00u32))
+}
+
+/// `sub.s fd, fs, ft` (`fmt = 16`, `funct = 0x01`).
+pub fn mips_sub_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr, ft: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, ft.code(), fs.code(), fd.code(), 0x01u32))
+}
+
+/// `mul.s fd, fs, ft` (`fmt = 16`, `funct = 0x02`).
+pub fn mips_mul_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr, ft: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, ft.code(), fs.code(), fd.code(), 0x02u32))
+}
+
+/// `div.s fd, fs, ft` (`fmt = 16`, `funct = 0x03`).
+pub fn mips_div_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr, ft: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, ft.code(), fs.code(), fd.code(), 0x03u32))
+}
+
+/// `sqrt.s fd, fs` (`fmt = 16`, `funct = 0x04`).
+pub fn mips_sqrt_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, 0u32, fs.code(), fd.code(), 0x04u32))
+}
+
+/// `abs.s fd, fs` (`fmt = 16`, `funct = 0x05`).
+pub fn mips_abs_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, 0u32, fs.code(), fd.code(), 0x05u32))
+}
+
+/// `mov.s fd, fs` (`fmt = 16`, `funct = 0x06`).
+pub fn mips_mov_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, 0u32, fs.code(), fd.code(), 0x06u32))
+}
+
+/// `neg.s fd, fs` (`fmt = 16`, `funct = 0x07`).
+pub fn mips_neg_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, 0u32, fs.code(), fd.code(), 0x07u32))
+}
+
+/// `trunc.w.s fd, fs` (`fmt = 16`, `funct = 0x0D`).
+pub fn mips_trunc_w_s(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, 0u32, fs.code(), fd.code(), 0x0Du32))
+}
+
+/// `cvt.s.w fd, fs` (`fmt = 20 = 0x14`, `funct = 0x20`).
+pub fn mips_cvt_s_w(mut a: Mips32Asm, fd: MipsFpr, fs: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x14u32, 0u32, fs.code(), fd.code(), 0x20u32))
+}
+
+/// `c.eq.s fs, ft` (`fmt = 16`, `funct = 0x32`).
+pub fn mips_c_eq_s(mut a: Mips32Asm, fs: MipsFpr, ft: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, ft.code(), fs.code(), 0u32, 0x32u32))
+}
+
+/// `c.lt.s fs, ft` (`fmt = 16`, `funct = 0x3C`).
+pub fn mips_c_lt_s(mut a: Mips32Asm, fs: MipsFpr, ft: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, ft.code(), fs.code(), 0u32, 0x3Cu32))
+}
+
+/// `c.le.s fs, ft` (`fmt = 16`, `funct = 0x3E`).
+pub fn mips_c_le_s(mut a: Mips32Asm, fs: MipsFpr, ft: MipsFpr) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x10u32, ft.code(), fs.code(), 0u32, 0x3Eu32))
+}
+
+/// `bc1f label` (`0x4500_0000`) + `nop` delay slot.
+pub fn mips_bc1f(mut a: Mips32Asm, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x11u32, 0x08u32, 0x00u32, 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+/// `bc1t label` (`0x4501_0000`) + `nop` delay slot.
+pub fn mips_bc1t(mut a: Mips32Asm, target: Label) {
+    let at = a.code.len()
+    mips_emit_word(mut a, mips_i(0x11u32, 0x08u32, 0x01u32, 0u32))
+    a.fixups.push(MipsBranchFixup { at, label: target })
+    mips_nop(mut a)
+}
+
+// ---------------------------------------------------------------------------
+// Safe MIPS32r2 + Allegrex-specific ISA extensions (verified against mips-opc.c)
+// ---------------------------------------------------------------------------
+
+/// `seb rd, rt` (`SPECIAL3/BSHFL 0x10`, `0x7c000420`).
+pub fn mips_seb(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x1Fu32, 0u32, rt.code(), rd.code(), 0x10u32, 0x20u32))
+}
+
+/// `seh rd, rt` (`SPECIAL3/BSHFL 0x18`, `0x7c000620`).
+pub fn mips_seh(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x1Fu32, 0u32, rt.code(), rd.code(), 0x18u32, 0x20u32))
+}
+
+/// `wsbh rd, rt` (`SPECIAL3/BSHFL 0x02`, `0x7c0000a0`).
+pub fn mips_wsbh(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x1Fu32, 0u32, rt.code(), rd.code(), 0x02u32, 0x20u32))
+}
+
+/// `rotr rd, rt, sa` (`SPECIAL` `srl` with `rs = 1`).
+pub fn mips_rotr(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, sa: u8) {
+    mips_emit_word(mut a, mips_r(0x00u32, 1u32, rt.code(), rd.code(), sa.to_u32(), 0x02u32))
+}
+
+/// `rotrv rd, rt, rs` (`SPECIAL` `srlv` with `shamt = 1`).
+pub fn mips_rotrv(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 1u32, 0x06u32))
+}
+
+/// `movz rd, rs, rt` (`SPECIAL 0x0A`, verified in `mips-opc.c`).
+pub fn mips_movz(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x0Au32))
+}
+
+/// `movn rd, rs, rt` (`SPECIAL 0x0B`, verified in `mips-opc.c`).
+pub fn mips_movn(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x0Bu32))
+}
+
+/// `ext rt, rs, pos, size` (`SPECIAL3 0x00`, `msbd = size - 1`).
+pub fn mips_ext(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, pos: u8, size: u8) requires size >= 1u8 && size <= 32u8 {
+    mips_emit_word(mut a, mips_r(0x1Fu32, rs.code(), rt.code(), (size - 1u8).to_u32(), pos.to_u32(), 0x00u32))
+}
+
+/// `ins rt, rs, pos, size` (`SPECIAL3 0x04`, `msb = pos + size - 1`).
+pub fn mips_ins(mut a: Mips32Asm, rt: MipsReg, rs: MipsReg, pos: u8, size: u8) requires size >= 1u8 && pos.to_u32() + size.to_u32() <= 32u32 {
+    let msb = pos.to_u32() + size.to_u32() - 1u32
+    mips_emit_word(mut a, mips_r(0x1Fu32, rs.code(), rt.code(), msb, pos.to_u32(), 0x04u32))
+}
+
+/// Allegrex `clz rd, rs` (`SPECIAL 0x16`).
+pub fn mips_allegrex_clz(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), 0u32, rd.code(), 0u32, 0x16u32))
+}
+
+/// Architecture-aware `clz rd, rs`: Allegrex uses `SPECIAL 0x16`, generic MIPS32 uses `SPECIAL2 0x20`.
+pub fn mips_clz(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg) {
+    if a.features.has_allegrex_ext {
+        mips_allegrex_clz(mut a, rd, rs)
+    } else {
+        mips_emit_word(mut a, mips_r(0x1Cu32, rs.code(), rd.code(), rd.code(), 0u32, 0x20u32))
+    }
+}
+
+/// `break` (`SPECIAL 0x0D`) — architectural trap instruction for `Trap` / `Unreachable`.
+pub fn mips_break(mut a: Mips32Asm) {
+    mips_emit_word(mut a, 0x0000_000Du32)
+}
+
+/// Allegrex `clo rd, rs` (`SPECIAL 0x17`).
+pub fn mips_allegrex_clo(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), 0u32, rd.code(), 0u32, 0x17u32))
+}
+
+/// Allegrex `madd rs, rt` (`SPECIAL 0x1c`).
+pub fn mips_allegrex_madd(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x1Cu32))
+}
+
+/// Allegrex `maddu rs, rt` (`SPECIAL 0x1d`).
+pub fn mips_allegrex_maddu(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x1Du32))
+}
+
+/// Allegrex `msub rs, rt` (`SPECIAL 0x2e`).
+pub fn mips_allegrex_msub(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x2Eu32))
+}
+
+/// Allegrex `msubu rs, rt` (`SPECIAL 0x2f`).
+pub fn mips_allegrex_msubu(mut a: Mips32Asm, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), 0u32, 0u32, 0x2Fu32))
+}
+
+/// Allegrex `max rd, rs, rt` (`SPECIAL 0x2c`).
+pub fn mips_allegrex_max(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x2Cu32))
+}
+
+/// Allegrex `min rd, rs, rt` (`SPECIAL 0x2d`).
+pub fn mips_allegrex_min(mut a: Mips32Asm, rd: MipsReg, rs: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x00u32, rs.code(), rt.code(), rd.code(), 0u32, 0x2Du32))
+}
+
+/// Allegrex `wsbw rd, rt` (`SPECIAL3/BSHFL 0x03`, `0x7c0000e0`).
+pub fn mips_allegrex_wsbw(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x1Fu32, 0u32, rt.code(), rd.code(), 0x03u32, 0x20u32))
+}
+
+/// Allegrex `bitrev rd, rt` (`SPECIAL3/BSHFL 0x14`, `0x7c000520`).
+pub fn mips_allegrex_bitrev(mut a: Mips32Asm, rd: MipsReg, rt: MipsReg) {
+    mips_emit_word(mut a, mips_r(0x1Fu32, 0u32, rt.code(), rd.code(), 0x14u32, 0x20u32))
+}
+
+// ---------------------------------------------------------------------------
+// Finalization & branch patching
+// ---------------------------------------------------------------------------
+
+/// Patch local branch fixups and return the target-neutral [[ObjImage]] for `ObjTarget.Mips32`.
+pub fn mips32_finish(mut a: Mips32Asm) -> ObjImage fails { ObjError } {
+    if !a.finished {
+        for fx in a.fixups {
+            let .Some(target_off) = a.labels[fx.label.raw.to_u64()] else {
+                fail ObjError.FieldOutsideSection
+            }
+            if fx.at + 4u64 > a.code.len() { fail ObjError.FieldOutsideSection }
+            // MIPS branch displacement is relative to delay-slot PC (`at + 4`), in 4-byte words.
+            let pc_next = fx.at + 4u64
+            let delta_bytes: i64 = target_off.to_i64() - pc_next.to_i64()
+            if (delta_bytes & 3i64) != 0i64 { fail ObjError.FieldOutsideSection }
+            let delta_words: i64 = delta_bytes / 4i64
+            if delta_words < -32768i64 || delta_words > 32767i64 { fail ObjError.Overflow }
+            let imm16: u32 = delta_words.to_i32().to_u32() & 0xFFFFu32
+            let b0 = a.code[fx.at].to_u32()
+            let b1 = a.code[fx.at + 1u64].to_u32()
+            let b2 = a.code[fx.at + 2u64].to_u32()
+            let b3 = a.code[fx.at + 3u64].to_u32()
+            let word = (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)) & 0xFFFF_0000u32
+            let patched = word | imm16
+            a.code[fx.at] = (patched & 0xFFu32).to_u8()
+            a.code[fx.at + 1u64] = ((patched >> 8u32) & 0xFFu32).to_u8()
+            a.code[fx.at + 2u64] = ((patched >> 16u32) & 0xFFu32).to_u8()
+            a.code[fx.at + 3u64] = ((patched >> 24u32) & 0xFFu32).to_u8()
+        }
+        a.finished = true
+    }
+    ObjImage {
+        target: ObjTarget.Mips32,
+        text: a.code.clone(),
+        rodata: a.consts.clone(),
+        symbols: a.symbols.clone(),
+        relocs: a.relocs.clone(),
+    }
+}

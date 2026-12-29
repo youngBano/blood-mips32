@@ -35,15 +35,16 @@ priv fn macho_reloc(target: ObjTarget, kind: RelocKind) -> Option<MachoReloc> {
             RelocKind.Pc32 => .Some(MachoReloc { r_type: X86_64_RELOC_SIGNED, pcrel: true }),
             RelocKind.Plt32 => .Some(MachoReloc { r_type: X86_64_RELOC_BRANCH, pcrel: true }),
             RelocKind.Abs64 => .Some(MachoReloc { r_type: X86_64_RELOC_UNSIGNED, pcrel: false }),
-            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => .None,
+            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 | .Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => .None,
         },
         ObjTarget.Aarch64 => match kind {
             RelocKind.Branch26 | .Jump26 => .Some(MachoReloc { r_type: ARM64_RELOC_BRANCH26, pcrel: true }),
             RelocKind.Page21 => .Some(MachoReloc { r_type: ARM64_RELOC_PAGE21, pcrel: true }),
             RelocKind.PageOff12 => .Some(MachoReloc { r_type: ARM64_RELOC_PAGEOFF12, pcrel: false }),
             RelocKind.Abs64 => .Some(MachoReloc { r_type: ARM64_RELOC_UNSIGNED, pcrel: false }),
-            RelocKind.Pc32 | .Plt32 | .GotPcRel => .None,
+            RelocKind.Pc32 | .Plt32 | .GotPcRel | .Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => .None,
         },
+        ObjTarget.Mips32 => .None,
     }
 }
 
@@ -51,7 +52,7 @@ priv fn macho_reloc(target: ObjTarget, kind: RelocKind) -> Option<MachoReloc> {
 priv fn macho_patches_field(kind: RelocKind) -> bool {
     match kind {
         RelocKind.Pc32 | .Plt32 | .Abs64 => true,
-        RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => false,
+        RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 | .Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => false,
     }
 }
 
@@ -70,13 +71,14 @@ priv fn macho_field_addend(target: ObjTarget, kind: RelocKind, addend: i64) -> i
                 addend + 4
             }
             RelocKind.Abs64 => addend,
-            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => fail ObjError.UnsupportedReloc,
+            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 | .Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => fail ObjError.UnsupportedReloc,
         },
         ObjTarget.Aarch64 => match kind {
             RelocKind.Branch26 | .Jump26 | .Page21 | .PageOff12 => 0,
             RelocKind.Abs64 => addend,
-            RelocKind.Pc32 | .Plt32 | .GotPcRel => fail ObjError.UnsupportedReloc,
+            RelocKind.Pc32 | .Plt32 | .GotPcRel | .Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => fail ObjError.UnsupportedReloc,
         },
+        ObjTarget.Mips32 => fail ObjError.UnsupportedReloc,
     }
 }
 
@@ -230,9 +232,9 @@ priv fn macho64_object(img: ObjImage) -> Vec<u8> fails { ObjError } {
     }
     let out: Vec<u8> = Vec.with_capacity<u8>(layout.total)
     out.push_u32_le(binfmt.MH_MAGIC_64)
-    let cpu: u32 = match img.target { ObjTarget.X86_64 => binfmt.CPU_TYPE_X86_64, ObjTarget.Aarch64 => binfmt.CPU_TYPE_ARM64 }
+    let cpu: u32 = match img.target { ObjTarget.X86_64 => binfmt.CPU_TYPE_X86_64, ObjTarget.Aarch64 => binfmt.CPU_TYPE_ARM64, ObjTarget.Mips32 => fail ObjError.UnsupportedReloc }
     out.push_u32_le(cpu)
-    let sub: u32 = match img.target { ObjTarget.X86_64 => 3, ObjTarget.Aarch64 => 0 }
+    let sub: u32 = match img.target { ObjTarget.X86_64 => 3, ObjTarget.Aarch64 => 0, ObjTarget.Mips32 => fail ObjError.UnsupportedReloc }
     out.push_u32_le(sub)
     out.push_u32_le(binfmt.MH_OBJECT)
     out.push_u32_le(3)

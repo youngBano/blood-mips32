@@ -97,6 +97,10 @@ fn NativeTrap.loads_bounds_args(t: NativeTrap) -> bool {
 
 struct NativeCold { label: Label, origin: Option<u32>, priv site_idx: u32, trap: NativeTrap }
 
+/// First-class native backend architecture selector (3-way dispatch across X64, Arm64, Mips32).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AsmArch { X64, Arm64, Mips32 }
+
 struct NativeCode {
     memo: AbiMemo
     trap: Label = native_unbound()
@@ -150,14 +154,37 @@ priv fn native_ensure_consts(mut c: NativeCode, m: BirModule) -> bool {
     true
 }
 
-fn NativeCode.x86(c: NativeCode) -> bool { c.on is .X86_64Linux }
-fn NativeCode.result(c: NativeCode) -> G { if c.x86() { .Acc } else { .A0 } }
-fn NativeCode.label(mut c: NativeCode) -> Label { if c.x86() { x64_label(mut c.x) } else { a64_label(mut c.a) } }
+fn NativeCode.arch(c: NativeCode) -> AsmArch {
+    match target_profile(c.on).arch {
+        .X86_64 => AsmArch.X64
+        .Aarch64 => AsmArch.Arm64
+        .Mips32 | .Wasm32 => AsmArch.Mips32
+    }
+}
+fn NativeCode.x86(c: NativeCode) -> bool { c.arch() is AsmArch.X64 }
+fn NativeCode.result(c: NativeCode) -> G {
+    match c.arch() {
+        .X64 | .Mips32 => .Acc
+        .Arm64 => .A0
+    }
+}
+fn NativeCode.label(mut c: NativeCode) -> Label {
+    match c.arch() {
+        .X64 => x64_label(mut c.x)
+        .Arm64 | .Mips32 => a64_label(mut c.a)
+    }
+}
 fn NativeCode.bind(mut c: NativeCode, l: Label) {
-    let _ = if c.x86() { x64_bind(mut c.x, l) } else { a64_bind(mut c.a, l) }
+    match c.arch() {
+        .X64 => { let _ = x64_bind(mut c.x, l) }
+        .Arm64 | .Mips32 => { let _ = a64_bind(mut c.a, l) }
+    }
 }
 fn NativeCode.jump(mut c: NativeCode, l: Label) {
-    if c.x86() { jmp(mut c.x, l) } else { b(mut c.a, l) }
+    match c.arch() {
+        .X64 => jmp(mut c.x, l)
+        .Arm64 | .Mips32 => b(mut c.a, l)
+    }
 }
 fn NativeCode.branch(mut c: NativeCode, cond: When, l: Label) {
     if c.x86() { jcc(mut c.x, cond.x(), l) } else { b_cond(mut c.a, cond.arm(), l) }

@@ -1,0 +1,495 @@
+/// Generic ELF32 little-endian MIPS (`EM_MIPS`) relocatable object (`.o`) writer.
+///
+/// Emits `ELFCLASS32`, `ELFDATA2LSB`, `ET_REL`, `EM_MIPS` (`8`), and caller-supplied `e_flags`
+/// (from `MipsFeatures.elf_flags`). Supports `.text`, `.rodata`, `.data`, `.bss` (`SHT_NOBITS`),
+/// and arbitrary custom named sections with per-section power-of-two `sh_addralign` (up to 4096).
+/// Uses 8-byte `SHT_REL` entries (`.rel.text`, `.rel<section>`) with in-place addends rather than
+/// `SHT_RELA`, sets `.symtab` `sh_info` strictly to the index of the first non-`STB_LOCAL` symbol
+/// (with `STN_UNDEF` at index 0), and enforces strictly paired `R_MIPS_HI16` / `R_MIPS_LO16`
+/// relocations.
+namespace compiler
+
+priv const ELF32_EHDR_BYTES: u64 = 52u64
+priv const ELF32_SHDR_BYTES: u64 = 40u64
+priv const ELF32_SYM_BYTES: u64 = 16u64
+priv const ELF32_REL_BYTES: u64 = 8u64
+
+priv const ELFCLASS32: u8 = 1u8
+priv const ELFDATA2LSB: u8 = 1u8
+priv const EM_MIPS: u16 = 8u16
+
+pub const ELF32_SHT_PROGBITS: u32 = 1u32
+priv const SHT_SYMTAB: u32 = 2u32
+pub const ELF32_SHT_NOBITS: u32 = 8u32
+priv const SHT_REL: u32 = 9u32
+
+pub const ELF32_SHF_WRITE: u32 = 1u32
+pub const ELF32_SHF_ALLOC: u32 = 2u32
+pub const ELF32_SHF_EXECINSTR: u32 = 4u32
+
+priv const MIPS_STB_LOCAL: u8 = 0u8
+priv const MIPS_STB_GLOBAL: u8 = 1u8
+priv const MIPS_STT_OBJECT: u8 = 1u8
+priv const MIPS_STT_FUNC: u8 = 2u8
+
+/// MIPS32 ELF32 relocation types (`ELF32_R_TYPE`).
+pub const R_MIPS_32: u8 = 2u8
+pub const R_MIPS_26: u8 = 4u8
+pub const R_MIPS_HI16: u8 = 5u8
+pub const R_MIPS_LO16: u8 = 6u8
+
+/// An additional named ELF32 section (`.data`, `.bss`, or custom `@section(".name")`).
+pub struct Elf32ExtraSection {
+    pub name: str
+    pub sh_type: u32
+    pub sh_flags: u32
+    pub sh_addralign: u32
+    pub data: Vec<u8>
+    pub nobits_size: u32
+}
+
+/// An additional symbol defined in an `Elf32ExtraSection` (or `.text`/`.rodata`).
+pub struct Elf32ExtraSym {
+    pub name: str
+    pub section_name: str
+    pub at: u32
+    pub size: u32
+    pub is_global: bool
+    pub is_func: bool
+}
+
+/// An additional relocation targeting an `Elf32ExtraSection` (emits `.rel<section_name>`).
+pub struct Elf32ExtraReloc {
+    pub section_name: str
+    pub at: u32
+    pub symbol: str
+    pub kind: RelocKind
+}
+
+priv struct Elf32SymEntry {
+    priv name: str
+    priv st_value: u32
+    priv st_size: u32
+    priv st_bind: u8
+    priv st_type: u8
+    priv st_shndx: u16
+}
+
+priv fn mips_reloc_type(kind: RelocKind) -> Option<u8> {
+    match kind {
+        RelocKind.Mips32 => .Some(R_MIPS_32),
+        RelocKind.Mips26 => .Some(R_MIPS_26),
+        RelocKind.MipsHi16 => .Some(R_MIPS_HI16),
+        RelocKind.MipsLo16 => .Some(R_MIPS_LO16),
+        _ => .None,
+    }
+}
+
+priv fn elf32_valid_align(align: u32) -> u32 {
+    if align == 0u32 { return 1u32 }
+    // Ensure power of two, capped at 4096.
+    if (align & (align - 1u32)) != 0u32 { return 4u32 }
+    if align > 4096u32 { 4096u32 } else { align }
+}
+
+/// Validates that every `R_MIPS_HI16` relocation in `relocs` is paired with a following
+/// `R_MIPS_LO16` targeting the same symbol (required by the MIPS O32 ELF ABI).
+priv fn mips_validate_relocs(relocs: [RelocSite], text_len: u64) fails { ObjError } {
+    let i: u64 = 0u64
+    while i < relocs.len {
+        let r = relocs[i]
+        if !(r.section is ObjSection.Text) { fail ObjError.UnsupportedReloc }
+        if mips_reloc_type(r.kind) is .None { fail ObjError.UnsupportedReloc }
+        if r.at + 4u64 > text_len { fail ObjError.FieldOutsideSection }
+        if r.kind is RelocKind.MipsHi16 {
+            let found_lo = false
+            let j = i + 1u64
+            while j < relocs.len {
+                if relocs[j].symbol == r.symbol && relocs[j].kind is RelocKind.MipsLo16 {
+                    found_lo = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found_lo { fail ObjError.UnsupportedReloc }
+        }
+        i += 1u64
+    }
+}
+
+priv fn mips_validate_extra_relocs(relocs: [Elf32ExtraReloc], sec_len: u64) fails { ObjError } {
+    let i: u64 = 0u64
+    while i < relocs.len {
+        let r = relocs[i]
+        if mips_reloc_type(r.kind) is .None { fail ObjError.UnsupportedReloc }
+        if r.at.to_u64() + 4u64 > sec_len { fail ObjError.FieldOutsideSection }
+        if r.kind is RelocKind.MipsHi16 {
+            let found_lo = false
+            let j = i + 1u64
+            while j < relocs.len {
+                if relocs[j].symbol == r.symbol && relocs[j].kind is RelocKind.MipsLo16 {
+                    found_lo = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found_lo { fail ObjError.UnsupportedReloc }
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_cstr_offset(mut tbl: Vec<u8>, s: str) -> u32 {
+    let off = tbl.len().to_u32()
+    let bytes = std.bytes.of_str(s)
+    tbl.push_bytes(bytes.view_of())
+    tbl.push(0u8)
+    off
+}
+
+priv fn elf32_write_shdr(
+    mut out: Vec<u8>,
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u32,
+    sh_addr: u32,
+    sh_offset: u32,
+    sh_size: u32,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u32,
+    sh_entsize: u32,
+) {
+    out.push_u32_le(sh_name)
+    out.push_u32_le(sh_type)
+    out.push_u32_le(sh_flags)
+    out.push_u32_le(sh_addr)
+    out.push_u32_le(sh_offset)
+    out.push_u32_le(sh_size)
+    out.push_u32_le(sh_link)
+    out.push_u32_le(sh_info)
+    out.push_u32_le(sh_addralign)
+    out.push_u32_le(sh_entsize)
+}
+
+/// Emit a complete ELF32 little-endian MIPS relocatable object (`.o`) from `img` plus optional
+/// dynamic extra sections (`.data`, `.bss`, custom `@section`), extra symbols, and per-section
+/// `SHT_REL` relocations, using explicit ELF `e_flags`.
+pub fn elf32_mips_object_ex(
+    img: ObjImage,
+    elf_flags: u32,
+    extra_sections: Vec<Elf32ExtraSection>,
+    extra_syms: Vec<Elf32ExtraSym>,
+    extra_relocs: Vec<Elf32ExtraReloc>,
+) -> Vec<u8> fails { ObjError } {
+    if !(img.target is ObjTarget.Mips32) { fail ObjError.UnsupportedReloc }
+    obj_check_defined_symbols(img.symbols.view_of(), img.text.len(), img.rodata.len())?
+    mips_validate_relocs(img.relocs.view_of(), img.text.len())?
+
+    // Section index assignment:
+    //   0: SHT_NULL
+    //   1: .text
+    //   2: .rodata
+    //   3 .. 3+K-1: extra_sections[0..K-1]
+    //   3+K: .rel.text
+    //   3+K+1 .. 3+K+R: .rel<extra_sec> for each extra section that has relocations
+    //   symtab_idx, strtab_idx, shstrtab_idx
+    let sec_idx_by_name = Map.new<str, u16>()
+    sec_idx_by_name.insert(".text", 1u16)
+    sec_idx_by_name.insert(".rodata", 2u16)
+    let k = extra_sections.len()
+    for ei in 0u64..k {
+        sec_idx_by_name.insert(extra_sections[ei].name.clone(), (3u64 + ei).to_u16())
+    }
+
+    // Group `extra_relocs` by extra section index and validate them.
+    let extra_rel_groups: Vec<Vec<Elf32ExtraReloc>> = Vec.with_capacity<Vec<Elf32ExtraReloc>>(k)
+    for _ in 0u64..k { extra_rel_groups.push([]) }
+    for er in extra_relocs {
+        let .Some(sidx) = sec_idx_by_name.lookup(er.section_name) else { fail ObjError.UnsupportedReloc }
+        if sidx < 3u16 { fail ObjError.UnsupportedReloc }
+        extra_rel_groups[(sidx - 3u16).to_u64()].push(er.clone())
+    }
+    let extra_rel_secs: Vec<u64> = []
+    for ei in 0u64..k {
+        if extra_rel_groups[ei].len() > 0u64 {
+            let slen = if extra_sections[ei].sh_type == ELF32_SHT_NOBITS {
+                0u64
+            } else {
+                extra_sections[ei].data.len()
+            }
+            mips_validate_extra_relocs(extra_rel_groups[ei].view_of(), slen)?
+            extra_rel_secs.push(ei)
+        }
+    }
+
+    let rel_text_idx: u16 = (3u64 + k).to_u16()
+    let symtab_idx: u16 = (3u64 + k + 1u64 + extra_rel_secs.len()).to_u16()
+    let strtab_idx: u16 = symtab_idx + 1u16
+    let shstrtab_idx: u16 = symtab_idx + 2u16
+    let total_shnum: u16 = shstrtab_idx + 1u16
+
+    // Build unified symbol table: all STB_LOCAL first, then STB_GLOBAL (including undefined).
+    let local_syms: Vec<Elf32SymEntry> = []
+    let global_syms: Vec<Elf32SymEntry> = []
+    let defined_names = Set.new<str>()
+
+    for s in img.symbols {
+        if !(s.kind is ObjSymKind.Undefined) {
+            if defined_names.contains(s.name) { continue }
+            defined_names.insert(s.name.clone())
+            let is_loc = is_local_sym(s)
+            let st_type: u8 = if s.section is ObjSection.Text { MIPS_STT_FUNC } else { MIPS_STT_OBJECT }
+            let ent = Elf32SymEntry {
+                name: s.name.clone(),
+                st_value: s.at.to_u32(),
+                st_size: 0u32,
+                st_bind: if is_loc { MIPS_STB_LOCAL } else { MIPS_STB_GLOBAL },
+                st_type,
+                st_shndx: section_index(s.section),
+            }
+            if is_loc { local_syms.push(ent) } else { global_syms.push(ent) }
+        }
+    }
+    for es in extra_syms {
+        if defined_names.contains(es.name) { continue }
+        let .Some(shndx) = sec_idx_by_name.lookup(es.section_name) else { fail ObjError.FieldOutsideSection }
+        defined_names.insert(es.name.clone())
+        let ent = Elf32SymEntry {
+            name: es.name.clone(),
+            st_value: es.at,
+            st_size: es.size,
+            st_bind: if es.is_global { MIPS_STB_GLOBAL } else { MIPS_STB_LOCAL },
+            st_type: if es.is_func { MIPS_STT_FUNC } else { MIPS_STT_OBJECT },
+            st_shndx: shndx,
+        }
+        if es.is_global { global_syms.push(ent) } else { local_syms.push(ent) }
+    }
+    // Add undefined symbols referenced by `img.symbols`, `img.relocs`, and `extra_relocs`.
+    for s in img.symbols {
+        if s.kind is ObjSymKind.Undefined && !defined_names.contains(s.name) {
+            defined_names.insert(s.name.clone())
+            global_syms.push(Elf32SymEntry {
+                name: s.name.clone(), st_value: 0u32, st_size: 0u32,
+                st_bind: MIPS_STB_GLOBAL, st_type: STT_NOTYPE, st_shndx: 0u16,
+            })
+        }
+    }
+    for r in img.relocs {
+        if !defined_names.contains(r.symbol) {
+            defined_names.insert(r.symbol.clone())
+            global_syms.push(Elf32SymEntry {
+                name: r.symbol.clone(), st_value: 0u32, st_size: 0u32,
+                st_bind: MIPS_STB_GLOBAL, st_type: STT_NOTYPE, st_shndx: 0u16,
+            })
+        }
+    }
+    for er in extra_relocs {
+        if !defined_names.contains(er.symbol) {
+            defined_names.insert(er.symbol.clone())
+            global_syms.push(Elf32SymEntry {
+                name: er.symbol.clone(), st_value: 0u32, st_size: 0u32,
+                st_bind: MIPS_STB_GLOBAL, st_type: STT_NOTYPE, st_shndx: 0u16,
+            })
+        }
+    }
+
+    let syms: Vec<Elf32SymEntry> = Vec.with_capacity<Elf32SymEntry>(local_syms.len() + global_syms.len())
+    let first_non_local: u32 = 1u32 + local_syms.len().to_u32()
+    syms.append_move(local_syms)
+    syms.append_move(global_syms)
+
+    let sym_count: u64 = 1u64 + syms.len()
+    if sym_count > 0x00FF_FFFFu64 { fail ObjError.Overflow }
+
+    let sym_idx_map = Map.new<str, u32>()
+    let strtab: Vec<u8> = [0u8]
+    let sym_name_offs: Vec<u32> = Vec.with_capacity<u32>(syms.len())
+    for i in 0u64..syms.len() {
+        sym_idx_map.insert(syms[i].name.clone(), (1u64 + i).to_u32())
+        sym_name_offs.push(push_cstr_offset(mut strtab, syms[i].name))
+    }
+
+    // Build `.shstrtab`.
+    let shstrtab: Vec<u8> = [0u8]
+    let sh_name_text = push_cstr_offset(mut shstrtab, ".text")
+    let sh_name_rodata = push_cstr_offset(mut shstrtab, ".rodata")
+    let sh_name_extras: Vec<u32> = Vec.with_capacity<u32>(k)
+    for ei in 0u64..k {
+        sh_name_extras.push(push_cstr_offset(mut shstrtab, extra_sections[ei].name))
+    }
+    let sh_name_rel_text = push_cstr_offset(mut shstrtab, ".rel.text")
+    let sh_name_rel_extras: Vec<u32> = Vec.with_capacity<u32>(extra_rel_secs.len())
+    for ri in 0u64..extra_rel_secs.len() {
+        let sec_name = extra_sections[extra_rel_secs[ri]].name
+        sh_name_rel_extras.push(push_cstr_offset(mut shstrtab, ".rel${sec_name}"))
+    }
+    let sh_name_symtab = push_cstr_offset(mut shstrtab, ".symtab")
+    let sh_name_strtab = push_cstr_offset(mut shstrtab, ".strtab")
+    let sh_name_shstrtab = push_cstr_offset(mut shstrtab, ".shstrtab")
+
+    // Compute file offsets for all sections honoring per-section `sh_addralign`.
+    let text_off = obj_checked_align_up(ELF32_EHDR_BYTES, 4u64)?
+    let rodata_off = obj_checked_align_up(obj_checked_add(text_off, img.text.len())?, 4u64)?
+    let cur = obj_checked_add(rodata_off, img.rodata.len())?
+
+    let extra_offs: Vec<u64> = Vec.with_capacity<u64>(k)
+    let extra_aligns: Vec<u32> = Vec.with_capacity<u32>(k)
+    for ei in 0u64..k {
+        let al = elf32_valid_align(extra_sections[ei].sh_addralign)
+        extra_aligns.push(al)
+        if extra_sections[ei].sh_type == ELF32_SHT_NOBITS {
+            extra_offs.push(cur)
+        } else {
+            let aligned = obj_checked_align_up(cur, al.to_u64())?
+            extra_offs.push(aligned)
+            cur = obj_checked_add(aligned, extra_sections[ei].data.len())?
+        }
+    }
+
+    let rel_text_off = obj_checked_align_up(cur, 4u64)?
+    let rel_text_len = obj_checked_mul(img.relocs.len(), ELF32_REL_BYTES)?
+    cur = obj_checked_add(rel_text_off, rel_text_len)?
+
+    let extra_rel_offs: Vec<u64> = Vec.with_capacity<u64>(extra_rel_secs.len())
+    let extra_rel_lens: Vec<u64> = Vec.with_capacity<u64>(extra_rel_secs.len())
+    for ri in 0u64..extra_rel_secs.len() {
+        let ei = extra_rel_secs[ri]
+        let roff = obj_checked_align_up(cur, 4u64)?
+        let rlen = obj_checked_mul(extra_rel_groups[ei].len(), ELF32_REL_BYTES)?
+        extra_rel_offs.push(roff)
+        extra_rel_lens.push(rlen)
+        cur = obj_checked_add(roff, rlen)?
+    }
+
+    let symtab_off = obj_checked_align_up(cur, 4u64)?
+    let symtab_len = obj_checked_mul(sym_count, ELF32_SYM_BYTES)?
+    let strtab_off = obj_checked_add(symtab_off, symtab_len)?
+    let shstr_off = obj_checked_add(strtab_off, strtab.len())?
+    let shoff = obj_checked_align_up(obj_checked_add(shstr_off, shstrtab.len())?, 4u64)?
+    let shdr_len = obj_checked_mul(total_shnum.to_u64(), ELF32_SHDR_BYTES)?
+    let total = obj_checked_add(shoff, shdr_len)?
+    if total > std.u32.MAX_U64 { fail ObjError.Overflow }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+
+    // 1. 52-byte Elf32_Ehdr.
+    out.push(0x7Fu8); out.push(0x45u8); out.push(0x4Cu8); out.push(0x46u8)
+    out.push(ELFCLASS32)
+    out.push(ELFDATA2LSB)
+    out.push(1u8) // EV_CURRENT
+    out.push(0u8) // ELFOSABI_NONE
+    binfmt.push_zeros(mut out, 8u64)
+    out.push_u16_le(binfmt.ET_REL)
+    out.push_u16_le(EM_MIPS)
+    out.push_u32_le(1u32) // e_version
+    out.push_u32_le(0u32) // e_entry
+    out.push_u32_le(0u32) // e_phoff
+    out.push_u32_le(shoff.to_u32()) // e_shoff
+    out.push_u32_le(elf_flags) // e_flags
+    out.push_u16_le(ELF32_EHDR_BYTES.to_u16()) // e_ehsize
+    out.push_u16_le(0u16) // e_phentsize
+    out.push_u16_le(0u16) // e_phnum
+    out.push_u16_le(ELF32_SHDR_BYTES.to_u16()) // e_shentsize
+    out.push_u16_le(total_shnum) // e_shnum
+    out.push_u16_le(shstrtab_idx) // e_shstrndx
+
+    // 2. `.text`
+    binfmt.push_zeros(mut out, text_off - out.len())
+    out.push_bytes(img.text.view_of())
+
+    // 3. `.rodata`
+    binfmt.push_zeros(mut out, rodata_off - out.len())
+    out.push_bytes(img.rodata.view_of())
+
+    // 4. Extra sections (`SHT_PROGBITS` only; `SHT_NOBITS` occupies 0 file bytes).
+    for ei in 0u64..k {
+        if extra_sections[ei].sh_type != ELF32_SHT_NOBITS {
+            binfmt.push_zeros(mut out, extra_offs[ei] - out.len())
+            out.push_bytes(extra_sections[ei].data.view_of())
+        }
+    }
+
+    // 5. `.rel.text`
+    binfmt.push_zeros(mut out, rel_text_off - out.len())
+    for r in img.relocs {
+        let .Some(rtype) = mips_reloc_type(r.kind) else { fail ObjError.UnsupportedReloc }
+        let sidx = sym_idx_map.lookup(r.symbol) ?? 0u32
+        let r_info: u32 = (sidx << 8u32) | rtype.to_u32()
+        out.push_u32_le(r.at.to_u32())
+        out.push_u32_le(r_info)
+    }
+
+    // 6. Extra `.rel<section>` tables.
+    for ri in 0u64..extra_rel_secs.len() {
+        let ei = extra_rel_secs[ri]
+        binfmt.push_zeros(mut out, extra_rel_offs[ri] - out.len())
+        for er in extra_rel_groups[ei] {
+            let .Some(rtype) = mips_reloc_type(er.kind) else { fail ObjError.UnsupportedReloc }
+            let sidx = sym_idx_map.lookup(er.symbol) ?? 0u32
+            let r_info: u32 = (sidx << 8u32) | rtype.to_u32()
+            out.push_u32_le(er.at)
+            out.push_u32_le(r_info)
+        }
+    }
+
+    // 7. `.symtab` (index 0 is STN_UNDEF).
+    binfmt.push_zeros(mut out, symtab_off - out.len())
+    binfmt.push_zeros(mut out, ELF32_SYM_BYTES)
+    for i in 0u64..syms.len() {
+        let s = syms[i]
+        let st_info: u8 = (s.st_bind << 4u8) | (s.st_type & 0x0Fu8)
+        out.push_u32_le(sym_name_offs[i])
+        out.push_u32_le(s.st_value)
+        out.push_u32_le(s.st_size)
+        out.push(st_info)
+        out.push(0u8)
+        out.push_u16_le(s.st_shndx)
+    }
+
+    // 8. `.strtab` & `.shstrtab`
+    out.push_bytes(strtab.view_of())
+    out.push_bytes(shstrtab.view_of())
+
+    // 9. Section header table.
+    binfmt.push_zeros(mut out, shoff - out.len())
+    // [0] SHT_NULL
+    elf32_write_shdr(mut out, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+    // [1] .text
+    elf32_write_shdr(mut out, sh_name_text, SHT_PROGBITS, (SHF_ALLOC | SHF_EXECINSTR).to_u32(), 0u32, text_off.to_u32(), img.text.len().to_u32(), 0u32, 0u32, 4u32, 0u32)
+    // [2] .rodata
+    elf32_write_shdr(mut out, sh_name_rodata, SHT_PROGBITS, SHF_ALLOC.to_u32(), 0u32, rodata_off.to_u32(), img.rodata.len().to_u32(), 0u32, 0u32, 4u32, 0u32)
+    // [3..3+K-1] Extra sections
+    for ei in 0u64..k {
+        let esec = extra_sections[ei]
+        let sh_size: u32 = if esec.sh_type == ELF32_SHT_NOBITS { esec.nobits_size } else { esec.data.len().to_u32() }
+        elf32_write_shdr(mut out, sh_name_extras[ei], esec.sh_type, esec.sh_flags, 0u32, extra_offs[ei].to_u32(), sh_size, 0u32, 0u32, extra_aligns[ei], 0u32)
+    }
+    // [rel_text_idx] .rel.text (sh_link = symtab_idx, sh_info = .text [1])
+    elf32_write_shdr(mut out, sh_name_rel_text, SHT_REL, 0u32, 0u32, rel_text_off.to_u32(), rel_text_len.to_u32(), symtab_idx.to_u32(), 1u32, 4u32, ELF32_REL_BYTES.to_u32())
+    // Extra `.rel<section>` headers
+    for ri in 0u64..extra_rel_secs.len() {
+        let ei = extra_rel_secs[ri]
+        let target_shndx: u32 = (3u64 + ei).to_u32()
+        elf32_write_shdr(mut out, sh_name_rel_extras[ri], SHT_REL, 0u32, 0u32, extra_rel_offs[ri].to_u32(), extra_rel_lens[ri].to_u32(), symtab_idx.to_u32(), target_shndx, 4u32, ELF32_REL_BYTES.to_u32())
+    }
+    // [symtab_idx] .symtab
+    elf32_write_shdr(mut out, sh_name_symtab, SHT_SYMTAB, 0u32, 0u32, symtab_off.to_u32(), symtab_len.to_u32(), strtab_idx.to_u32(), first_non_local, 4u32, ELF32_SYM_BYTES.to_u32())
+    // [strtab_idx] .strtab
+    elf32_write_shdr(mut out, sh_name_strtab, SHT_STRTAB, 0u32, 0u32, strtab_off.to_u32(), strtab.len().to_u32(), 0u32, 0u32, 1u32, 0u32)
+    // [shstrtab_idx] .shstrtab
+    elf32_write_shdr(mut out, sh_name_shstrtab, SHT_STRTAB, 0u32, 0u32, shstr_off.to_u32(), shstrtab.len().to_u32(), 0u32, 0u32, 1u32, 0u32)
+
+    out
+}
+
+/// Emit a complete ELF32 little-endian MIPS relocatable object (`.o`) from `img`
+/// using explicit ELF `e_flags`.
+pub fn elf32_mips_object_with_flags(img: ObjImage, elf_flags: u32) -> Vec<u8> fails { ObjError } {
+    elf32_mips_object_ex(img, elf_flags, [], [], [])?
+}
+
+/// Emit a generic ELF32 MIPS relocatable object with caller-specified `e_flags`.
+pub fn elf32_mips_object(img: ObjImage, e_flags: u32) -> Vec<u8> fails { ObjError } {
+    elf32_mips_object_with_flags(img, e_flags)?
+}

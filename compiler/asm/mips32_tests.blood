@@ -1,0 +1,390 @@
+/// Unit tests for the Sony PSP (MIPS32 Allegrex) target profile, PspDev linker driver,
+/// native MIPS32/Allegrex encoder, and PRX-compatible ELF32 relocatable object writer.
+namespace compiler
+
+priv fn mips_read_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn mips_read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+test "psp target profile and 5 orthogonal mips32 axes" {
+    // 1. Generic bare-metal MIPS32r2: (Mips32, Generic, MipsO32, Elf32Mips, Os.None)
+    let .Some(none_pt) = target_from_name_or_triple("mipsel-unknown-none") else { assert false; return }
+    assert none_pt.llvm_target() is LlvmTarget.MipselNone
+    let none_prof = target_profile(LlvmTarget.MipselNone)
+    assert none_prof.arch is TargetArch.Mips32
+    assert none_prof.mips_cpu is MipsCpu.Generic
+    assert none_prof.c_abi is CAbi.MipsO32
+    assert none_prof.obj_format is ObjFormat.Elf32Mips
+    assert none_prof.os is TargetOsKind.None
+    assert !none_prof.is_psp()
+    assert none_prof.is_freestanding()
+    assert none_prof.max_atomic_width() == 32u8
+    assert none_prof.mips_features().has_3op_mul
+    assert !none_prof.mips_features().single_float_only
+    assert !none_prof.mips_features().has_allegrex_ext
+    assert none_prof.mips_features().elf_flags == 0x7000_1001u32
+
+    // 2. Sony PSP User mode: (Mips32, Allegrex, MipsO32, Elf32Mips, Os.PspUser)
+    let .Some(short_pt) = target_from_name_or_triple("psp") else { assert false; return }
+    assert short_pt.llvm_target() is LlvmTarget.MipselPsp
+    assert short_pt.env() is ParsedEnv.Psp
+    let .Some(triple_pt) = target_from_name_or_triple("mipsel-sony-psp") else { assert false; return }
+    assert triple_pt == short_pt
+
+    let prof = target_profile(LlvmTarget.MipselPsp)
+    assert prof.arch is TargetArch.Mips32
+    assert prof.mips_cpu is MipsCpu.Allegrex
+    assert prof.ptr_width is PtrWidth.B32
+    assert prof.c_abi is CAbi.MipsO32
+    assert prof.endian is Endian.Little
+    assert prof.obj_format is ObjFormat.Elf32Mips
+    assert prof.os is TargetOsKind.PspUser
+    assert prof.is_psp()
+    assert !prof.is_psp_kernel()
+    assert prof.psp_mod_attribute() == 0x0000u16
+    assert !prof.allows_kernel_mmio()
+    assert prof.os_tag() == 3u8
+    assert prof.max_atomic_width() == 0u8
+    assert prof.mips_features().elf_flags == 0x1000_1001u32
+    assert !prof.mips_features().has_3op_mul
+    assert prof.mips_features().single_float_only
+    assert prof.mips_features().has_allegrex_ext
+    assert shard_layout(LlvmTarget.MipselPsp) == "e-m:m-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64"
+
+    // 3. Sony PSP Kernel mode: (Mips32, Allegrex, MipsO32, Elf32Mips, Os.PspKernel)
+    let .Some(k_short) = target_from_name_or_triple("psp-kernel") else { assert false; return }
+    assert k_short.llvm_target() is LlvmTarget.MipselPspKernel
+    assert k_short.env() is ParsedEnv.Psp
+    let .Some(k_triple) = target_from_name_or_triple("mipsel-sony-psp-kernel") else { assert false; return }
+    assert k_triple == k_short
+
+    let kprof = target_profile(LlvmTarget.MipselPspKernel)
+    assert kprof.arch is TargetArch.Mips32
+    assert kprof.mips_cpu is MipsCpu.Allegrex
+    assert kprof.c_abi is CAbi.MipsO32
+    assert kprof.obj_format is ObjFormat.Elf32Mips
+    assert kprof.os is TargetOsKind.PspKernel
+    assert kprof.is_psp()
+    assert kprof.is_psp_kernel()
+    assert kprof.psp_mod_attribute() == 0x1000u16
+    assert kprof.allows_kernel_mmio()
+    assert kprof.max_atomic_width() == 0u8
+    assert kprof.mips_features().elf_flags == 0x1000_1001u32
+}
+
+test "mips32 allegrex encoder opcodes and forbidden-mul avoidance" {
+    let a = mips32_new()
+    mips_allegrex_max(mut a, MipsReg.V0, MipsReg.A0, MipsReg.A1)
+    mips_allegrex_min(mut a, MipsReg.V1, MipsReg.A0, MipsReg.A1)
+    mips_allegrex_wsbw(mut a, MipsReg.T0, MipsReg.A0)
+    mips_allegrex_bitrev(mut a, MipsReg.T1, MipsReg.A0)
+    mips_allegrex_clz(mut a, MipsReg.T2, MipsReg.A0)
+    mips_allegrex_clo(mut a, MipsReg.T3, MipsReg.A0)
+    mips_mult(mut a, MipsReg.A0, MipsReg.A1)
+    mips_mflo(mut a, MipsReg.V0)
+
+    let .Ok(img) = (try mips32_finish(mut a)) else { assert false; return }
+    assert img.text.len() == 32u64
+    // `max` uses SPECIAL funct 0x2c; `min` uses SPECIAL funct 0x2d.
+    assert (mips_read_u32_le(img.text.view_of(), 0u64) & 0x3Fu32) == 0x2Cu32
+    assert (mips_read_u32_le(img.text.view_of(), 4u64) & 0x3Fu32) == 0x2Du32
+    // `wsbw` = 0x7c0000e0 base; `bitrev` = 0x7c000520 base.
+    assert (mips_read_u32_le(img.text.view_of(), 8u64) & 0xFFE0_07FFu32) == 0x7C00_00E0u32
+    assert (mips_read_u32_le(img.text.view_of(), 12u64) & 0xFFE0_07FFu32) == 0x7C00_0520u32
+    // Allegrex `clz` = SPECIAL 0x16; `clo` = SPECIAL 0x17.
+    assert (mips_read_u32_le(img.text.view_of(), 16u64) & 0xFC1F_07FFu32) == 0x0000_0016u32
+    assert (mips_read_u32_le(img.text.view_of(), 20u64) & 0xFC1F_07FFu32) == 0x0000_0017u32
+    // Verify zero forbidden SPECIAL2 (opcode 0x1c, funct 0x02) `mul` words exist.
+    let i: u64 = 0u64
+    while i < img.text.len() {
+        let w = mips_read_u32_le(img.text.view_of(), i)
+        let is_forbidden_mul = ((w >> 26u32) == 0x1Cu32) && ((w & 0x3Fu32) == 0x02u32)
+        assert !is_forbidden_mul
+        i += 4u64
+    }
+}
+
+test "mips32 elf32 smoke object for blood_main() -> i32 { 42 }" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips32_emit_const_i32_fn(mut a, "blood_main", 42i32)
+    let .Ok(img) = (try mips32_finish(mut a)) else { assert false; return }
+    let .Ok(obj) = (try elf32_mips_object(img, MIPS_FEATURES_ALLEGREX.elf_flags)) else { assert false; return }
+
+    // ELF32 little-endian EM_MIPS header with Allegrex PRX e_flags.
+    assert obj[0u64] == 0x7Fu8 && obj[1u64] == 0x45u8 && obj[2u64] == 0x4Cu8 && obj[3u64] == 0x46u8
+    assert obj[4u64] == 1u8 // ELFCLASS32
+    assert obj[5u64] == 1u8 // ELFDATA2LSB
+    assert mips_read_u16_le(obj.view_of(), 16u64) == 1u16 // ET_REL
+    assert mips_read_u16_le(obj.view_of(), 18u64) == 8u16 // EM_MIPS
+    assert mips_read_u32_le(obj.view_of(), 36u64) == 0x1000_1001u32
+
+    // Verify `.rel.text` is SHT_REL (9), not SHT_RELA (4), and `.symtab` sh_info == 1.
+    let shoff = mips_read_u32_le(obj.view_of(), 32u64).to_u64()
+    let rel_shdr = shoff + 3u64 * 40u64
+    let sym_shdr = shoff + 4u64 * 40u64
+    assert mips_read_u32_le(obj.view_of(), rel_shdr + 4u64) == 9u32 // SHT_REL
+    assert mips_read_u32_le(obj.view_of(), sym_shdr + 28u64) == 1u32 // sh_info = first non-local
+}
+
+test "mips32 elf32 enforces paired HI16/LO16 relocations" {
+    // Paired `lui` + `addiu` via `mips_la_sym` must succeed.
+    let ok_asm = mips32_new()
+    mips_define_sym(mut ok_asm, "load_sym", ObjSymKind.Global)
+    mips_la_sym(mut ok_asm, MipsReg.V0, "ext_global")
+    mips_jr(mut ok_asm, MipsReg.Ra)
+    let .Ok(ok_img) = (try mips32_finish(mut ok_asm)) else { assert false; return }
+    assert (try elf32_mips_object(ok_img, MIPS_FEATURES_GENERIC.elf_flags)).is_ok()
+
+    // Orphan `R_MIPS_HI16` without a matching `R_MIPS_LO16` must fail.
+    let bad_asm = mips32_new()
+    mips_lui(mut bad_asm, MipsReg.V0, 0u16)
+    bad_asm.relocs.push(RelocSite {
+        section: ObjSection.Text,
+        at: 0u64,
+        symbol: "ext_global",
+        kind: RelocKind.MipsHi16,
+        addend: 0i64,
+    })
+    let .Ok(bad_img) = (try mips32_finish(mut bad_asm)) else { assert false; return }
+    assert (try elf32_mips_object(bad_img, MIPS_FEATURES_GENERIC.elf_flags)).is_err()
+}
+
+test "mips32 cop1 single-float, unaligned mem, and allegrex extensions" {
+    let a = mips32_new()
+    mips_cvt_s_w(mut a, MipsFpr.F0, MipsFpr.F2)
+    mips_trunc_w_s(mut a, MipsFpr.F4, MipsFpr.F6)
+    mips_sqrt_s(mut a, MipsFpr.F8, MipsFpr.F10)
+    mips_abs_s(mut a, MipsFpr.F12, MipsFpr.F14)
+    mips_neg_s(mut a, MipsFpr.F16, MipsFpr.F18)
+    mips_c_eq_s(mut a, MipsFpr.F0, MipsFpr.F2)
+    let target = mips_label(mut a)
+    mips_bc1t(mut a, target)
+    mips_bind(mut a, target)
+    mips_lwl(mut a, MipsReg.T0, 3i16, MipsReg.A0)
+    mips_lwr(mut a, MipsReg.T0, 0i16, MipsReg.A0)
+    mips_swl(mut a, MipsReg.T0, 3i16, MipsReg.A1)
+    mips_swr(mut a, MipsReg.T0, 0i16, MipsReg.A1)
+    mips_movz(mut a, MipsReg.V0, MipsReg.A0, MipsReg.A1)
+    mips_movn(mut a, MipsReg.V1, MipsReg.A0, MipsReg.A1)
+    mips_rotrv(mut a, MipsReg.T1, MipsReg.T0, MipsReg.A2)
+    mips_allegrex_maddu(mut a, MipsReg.A0, MipsReg.A1)
+    mips_allegrex_msubu(mut a, MipsReg.A0, MipsReg.A1)
+    mips_sync(mut a)
+
+    let .Ok(img) = (try mips32_finish(mut a)) else { assert false; return }
+    assert img.text.len() == 18u64 * 4u64
+    // cvt.s.w $f0, $f2 -> 0x46801020
+    assert mips_read_u32_le(img.text.view_of(), 0u64) == 0x4680_1020u32
+    // trunc.w.s $f4, $f6 -> 0x4600310d
+    assert mips_read_u32_le(img.text.view_of(), 4u64) == 0x4600_310Du32
+    // sync -> 0x0000000f
+    assert mips_read_u32_le(img.text.view_of(), 17u64 * 4u64) == 0x0000_000Fu32
+}
+
+test "mips32 native emit generic and allegrex elf32 objects" {
+    // 1. Allegrex `01_const_ret`: `blood_test_main() -> i32 { 42 }`
+    let a1 = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips32_emit_const_i32_fn(mut a1, "blood_test_main", 42i32)
+    let .Ok(img1) = (try mips32_finish(mut a1)) else { assert false; return }
+    let .Ok(obj1) = (try elf32_mips_object(img1, MIPS_FEATURES_ALLEGREX.elf_flags)) else { assert false; return }
+    assert obj1.len() > 52u64
+    assert mips_read_u32_le(obj1.view_of(), 36u64) == 0x1000_1001u32
+
+    // 2. Generic MIPS32r2 object carries `EF_MIPS_ARCH_32R2 | EF_MIPS_ABI_O32 | EF_MIPS_NOREORDER`.
+    let a2 = mips32_new_for(MIPS_FEATURES_GENERIC)
+    mips32_emit_const_i32_fn(mut a2, "generic_main", 7i32)
+    let .Ok(img2) = (try mips32_finish(mut a2)) else { assert false; return }
+    let .Ok(obj2) = (try elf32_mips_object(img2, MIPS_FEATURES_GENERIC.elf_flags)) else { assert false; return }
+    assert obj2.len() > 52u64
+    assert mips_read_u32_le(obj2.view_of(), 36u64) == 0x7000_1001u32
+}
+
+test "mips32 clz subtarget encoding, break trap, and import_stub symbol stripping" {
+    // 1. `mips_clz` emits SPECIAL 0x16 on Allegrex vs SPECIAL2 0x20 on Generic MIPS32.
+    let ag = mips32_new_for(MIPS_FEATURES_GENERIC)
+    mips_clz(mut ag, MipsReg.T2, MipsReg.T0)
+    mips_break(mut ag)
+    let .Ok(ig) = (try mips32_finish(mut ag)) else { assert false; return }
+    let w_clz_gen = mips_read_u32_le(ig.text.view_of(), 0u64)
+    let w_brk = mips_read_u32_le(ig.text.view_of(), 4u64)
+    assert ((w_clz_gen >> 26u32) & 0x3Fu32) == 0x1Cu32
+    assert (w_clz_gen & 0x3Fu32) == 0x20u32
+    assert w_brk == 0x0000_000Du32
+
+    let aa = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_clz(mut aa, MipsReg.T2, MipsReg.T0)
+    let .Ok(ia) = (try mips32_finish(mut aa)) else { assert false; return }
+    let w_clz_alg = mips_read_u32_le(ia.text.view_of(), 0u64)
+    assert ((w_clz_alg >> 26u32) & 0x3Fu32) == 0x00u32
+    assert (w_clz_alg & 0x3Fu32) == 0x16u32
+
+    // 2. `ffi_bare_c_symbol` strips `@import_stub` metadata cleanly.
+    let spelled = blood.ffi_import_stub_spell("TestLib", 0x1234_5678u32, "test_stub_fn")
+    assert blood.ffi_bare_c_symbol(spelled) == "test_stub_fn"
+}
+
+test "mips32 batch 1 bit builtins emit allegrex bitrev+clz, wsbw, wsbh, and generic fallbacks" {
+    // Verify `mips32_emit_tz32` uses `bitrev` (SPECIAL3/BSHFL shamt=0x14) + `clz` on Allegrex,
+    // and zero-checked `subu+and+clz` (no `bitrev`) on Generic MIPS32.
+    let aa = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips32_emit_tz32(mut aa, MipsReg.T2, MipsReg.T0)
+    mips32_emit_bswap32(mut aa, MipsReg.T3, MipsReg.T0)
+    mips32_emit_popcount32(mut aa, MipsReg.T4, MipsReg.T0)
+    let .Ok(ia) = (try mips32_finish(mut aa)) else { assert false; return }
+    // First word: `bitrev $t2, $t0` -> op=0x1F, rs=0, rt=8, rd=10, shamt=0x14, funct=0x20 -> 0x7C085520
+    assert mips_read_u32_le(ia.text.view_of(), 0u64) == 0x7C08_5520u32
+    // Second word: Allegrex `clz $t2, $t2` -> SPECIAL 0x16
+    assert (mips_read_u32_le(ia.text.view_of(), 4u64) & 0x3Fu32) == 0x16u32
+    // Third word: Allegrex `wsbw $t3, $t0` -> op=0x1F, shamt=0x03, funct=0x20 -> 0x7C0858E0
+    assert mips_read_u32_le(ia.text.view_of(), 8u64) == 0x7C08_58E0u32
+
+    let ag = mips32_new_for(MIPS_FEATURES_GENERIC)
+    mips32_emit_tz32(mut ag, MipsReg.T2, MipsReg.T0)
+    mips32_emit_bswap32(mut ag, MipsReg.T3, MipsReg.T0)
+    let .Ok(ig) = (try mips32_finish(mut ag)) else { assert false; return }
+    // Generic tz32 starts with `bne $t0, $zero, lbl_nz` (op=0x05), zero `bitrev` instructions.
+    assert ((mips_read_u32_le(ig.text.view_of(), 0u64) >> 26u32) & 0x3Fu32) == 0x05u32
+}
+
+test "mips32 elf32 dynamic sections support 64-byte align, nobits bss, and per-section relocs" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips32_emit_const_i32_fn(mut a, "dma_fn", 1i32)
+    let .Ok(img) = (try mips32_finish(mut a)) else { assert false; return }
+    let dma_bytes: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0u64..64u64 { dma_bytes.push(0u8) }
+    let extra_secs: Vec<Elf32ExtraSection> = [
+        Elf32ExtraSection {
+            name: ".dma_buf", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+            sh_addralign: 64u32, data: dma_bytes, nobits_size: 0u32,
+        },
+        Elf32ExtraSection {
+            name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+            sh_addralign: 16u32, data: [], nobits_size: 128u32,
+        },
+    ]
+    let extra_syms: Vec<Elf32ExtraSym> = [
+        Elf32ExtraSym { name: "g_dma", section_name: ".dma_buf", at: 0u32, size: 64u32, is_global: true, is_func: false },
+        Elf32ExtraSym { name: "g_bss", section_name: ".bss", at: 0u32, size: 128u32, is_global: true, is_func: false },
+    ]
+    let extra_rels: Vec<Elf32ExtraReloc> = [
+        Elf32ExtraReloc { section_name: ".dma_buf", at: 0u32, symbol: "dma_fn", kind: RelocKind.Mips32 },
+    ]
+    let .Ok(obj) = (try elf32_mips_object_ex(img, MIPS_FEATURES_ALLEGREX.elf_flags, extra_secs, extra_syms, extra_rels)) else {
+        assert false; return
+    }
+    // Check e_shnum = 10 (null, .text, .rodata, .dma_buf, .bss, .rel.text, .rel.dma_buf, .symtab, .strtab, .shstrtab)
+    let shnum = obj[48u64].to_u32() | (obj[49u64].to_u32() << 8u32)
+    assert shnum == 10u32
+    // Verify `.dma_buf` section header [3] has sh_addralign == 64 (offset +32 inside 40-byte Shdr).
+    let shoff = mips_read_u32_le(obj.view_of(), 32u64).to_u64()
+    let dma_sh_align = mips_read_u32_le(obj.view_of(), shoff + 3u64 * 40u64 + 32u64)
+    assert dma_sh_align == 64u32
+    // Verify `.bss` section header [4] has sh_type == SHT_NOBITS (8) and sh_size == 128.
+    let bss_sh_type = mips_read_u32_le(obj.view_of(), shoff + 4u64 * 40u64 + 4u64)
+    let bss_sh_size = mips_read_u32_le(obj.view_of(), shoff + 4u64 * 40u64 + 20u64)
+    assert bss_sh_type == 8u32 && bss_sh_size == 128u32
+}
+
+test "mips32 o32 by-value struct arg word packing and sret" {
+    // Build a minimal BirModule with `struct Pair { a: i32, b: i32 }` (8 bytes, align 4),
+    // and a function `caller(p: Pair, tag: u32) -> Pair` calling `extern c_callee(p, tag) -> Pair`.
+    // In MIPS O32: $a0 = hidden sret ptr, $a1 = p.a, $a2 = p.b, $a3 = tag.
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit,                           // 0
+        BirTypeNode.Scalar { scalar: BirScalar.I32 }, // 1
+        BirTypeNode.Scalar { scalar: BirScalar.U32 }, // 2
+        BirTypeNode.Struct { def: 0u32 },           // 3: Pair
+    ]
+    let pair_def = BirStructDef {
+        def: 0u32,
+        fields: [
+            BirField { name: "a", ty: 1u32, align: 0u32, private: false },
+            BirField { name: "b", ty: 1u32, align: 0u32, private: false },
+        ],
+        field_ranges: [Option.None, Option.None],
+        repr: BirRepr.C { nopad: false },
+        align: 0u32,
+        linear: false,
+        interior_mut: false,
+        copy: true,
+    }
+    let m = BirModule {
+        entry: 0u32, uses_arena: false, uses_process: false,
+        structs: [pair_def], struct_order: [0u32],
+        enums: [], enum_order: [],
+        consts: [], const_order: [],
+        functions: [], services: [], names: [], runtime: [], strings: [],
+        refs: [BirRef.Layout { id: LayoutHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 } }],
+        types, baked: [], bytes: std.buf.new<u8>(),
+    }
+    let c_sig = CSignature {
+        symbol: "c_callee",
+        kind: FfiKind.Plain,
+        params: [CParam.StructVal { def: 0u32 }, CParam.Int { scalar: BirScalar.U32 }],
+        ret: CRet.StructVal { def: 0u32 },
+        errno: false,
+        variadic_from: Option.None,
+        callbacks: [],
+    }
+    let f = BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            BirParam { name: "p", slot: 0u32, ty: 3u32, convention: ParamConvention.Move },
+            BirParam { name: "tag", slot: 1u32, ty: 2u32, convention: ParamConvention.Move },
+        ],
+        return_type: 3u32,
+        slots: [
+            BirSlot { id: 0u32, name: "p", ty: 3u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "tag", ty: 2u32, kind: BirSlotKind.ParamValue },
+        ],
+        reg_types: [3u32, 2u32, 3u32], // r0: Pair, r1: u32, r2: Pair (ret)
+        blocks: [BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [
+                BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } } },
+                BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.LoadPlace { dst: 1u32, place: BirPlace { root: 1u32, projections: [] } } },
+                BirInst {
+                    origin: Option.None, body_start: 0u64, body_len: 0u64,
+                    op: BirOp.CCall {
+                        dst: 2u32, sig: c_sig,
+                        args: [
+                            BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Move },
+                            BirCallArg.ByValue { reg: 1u32, convention: ParamConvention.Move },
+                        ],
+                        errno: Option.None,
+                    },
+                },
+            ],
+            term: BirTerminator.Return { value: 2u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    let ok = try { lower_mips32_add_fn(mut a, m, f, "o32_pair_caller", [], [], 3i32)?; true } catch { _ => false }
+    assert ok
+    let .Ok(img) = (try mips32_finish(mut a)) else { assert false; return }
+    // Verify `lw $a1`, `lw $a2`, `lw $a3` appear before `jal c_callee` (op=0x23, rt=5/6/7).
+    let saw_a1 = false
+    let saw_a2 = false
+    let saw_a3 = false
+    let off: u64 = 0u64
+    while off + 4u64 <= img.text.len() {
+        let w = mips_read_u32_le(img.text.view_of(), off)
+        let op = (w >> 26u32) & 0x3Fu32
+        let rt = (w >> 16u32) & 0x1Fu32
+        if op == 0x23u32 {
+            if rt == 5u32 { saw_a1 = true }
+            if rt == 6u32 { saw_a2 = true }
+            if rt == 7u32 { saw_a3 = true }
+        }
+        off += 4u64
+    }
+    assert saw_a1 && saw_a2 && saw_a3
+}
