@@ -69,16 +69,19 @@ priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: Emi
     }
     let line = if input.zeroed {
         let zty: str = mem_ty(m, mut memo, input.ty)
-        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty: zty, init: "zeroinitializer" }, input.align)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty: zty, init: "zeroinitializer" }, input.align, input.section)
     } else {
         let target = match known_target {
             Option.Some(t) => t
             Option.None => target_from_triple(input.target) ?? fail BodyGap { reason: "unknown const unit target: ${input.target}" }
         }
         let (ty, init): (str, str) = render_const_payload(input.bytes, input.ptrs, names, memo.abi.ptr, input.ty, m.types, target)
-        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty, init }, input.align)
+        const_global_def_line(ConstGlobalDef { sym: input.sym.raw, linkage, ty, init }, input.align, input.section)
     }
     rows.push(global_row(input.sym.raw, line, false))
+    if input.used {
+        rows.push(used_row(input.sym.raw))
+    }
     rows
 }
 
@@ -93,7 +96,7 @@ priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: Emi
 /// `zeroinitializer` to avoid expanding zero tables in mirrored shards.
 priv fn render_typed_int_array_const(bytes: Vec<u8>, ty: u32, types: Vec<BirTypeNode>, target: LlvmTarget) -> Option<(str, str)> {
     match target_profile(target).arch {
-        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 => ()
+        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 | TargetArch.Mips32 => ()
     }
     let nbytes = bytes.len()
     if nbytes == 0u64 || nbytes > CONST_MIRROR_MAX_BYTES || ty.to_u64() >= types.len() { return .None }
@@ -143,14 +146,19 @@ priv struct ConstGlobalDef { priv sym: view str, priv linkage: view str, priv ty
 
 /// Shared formatter for canonical (`hidden`) and mirrored (`available_externally hidden`) baked
 /// constant global definitions so both stay byte-identical aside from linkage.
-priv fn const_global_def_line(d: ConstGlobalDef, align: u64) -> str {
-    let line: str = str_cap_seed(d.sym.len() + d.linkage.len() + d.ty.len() + d.init.len() + 32u64, d.sym)
+priv fn const_global_def_line(d: ConstGlobalDef, align: u64, section: Option<str> = Option.None) -> str {
+    let line: str = str_cap_seed(d.sym.len() + d.linkage.len() + d.ty.len() + d.init.len() + 48u64, d.sym)
     line.push(" = ")
     line.push(d.linkage)
     line.push(" constant ")
     line.push(d.ty)
     line.push(" ")
     line.push(d.init)
+    if section is Option.Some(sec) && sec.len() > 0u64 {
+        line.push(", section \"")
+        line.push(sec)
+        line.push("\"")
+    }
     line.push(", align ")
     line.push_u64(align)
     line.push("\n")
@@ -163,7 +171,7 @@ priv fn const_global_def_line(d: ConstGlobalDef, align: u64) -> str {
 /// bytes, and alignment via [[render_const_payload]] and [[const_global_def_line]]. Returns `.None`
 /// otherwise.
 pub fn unit_const_mirror_line(input: ConstUnitInput) -> Option<str> {
-    if input.zeroed || input.bytes.len() == 0u64 || input.bytes.len() > CONST_MIRROR_MAX_BYTES { return .None }
+    if input.zeroed || input.used || input.section is Option.Some || input.bytes.len() == 0u64 || input.bytes.len() > CONST_MIRROR_MAX_BYTES { return .None }
     if input.ptrs.len() > 0u64 || input.side.len() > 0u64 || input.strings.len() > 0u64 { return .None }
     if !unit_sym_ok(input.sym.raw) { return .None }
     try { check_const_align(input.align, "const")? } catch { BodyGap { .. } => return .None }

@@ -77,7 +77,10 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         LlvmTarget.X86_64Windows
         | LlvmTarget.Aarch64Windows
         | LlvmTarget.Wasm32Unknown
-        | LlvmTarget.Wasm32Wasi => .None
+        | LlvmTarget.Wasm32Wasi
+        | LlvmTarget.MipselNone
+        | LlvmTarget.MipselPsp
+        | LlvmTarget.MipselPspKernel => .None
     }
 }
 
@@ -98,7 +101,7 @@ pub fn crash_target_layout(target: LlvmTarget) -> CrashTargetLayout {
         .Some(layout) => layout
         .None => {
             let ret_sub: u64 = match target_profile(target).arch {
-                TargetArch.Aarch64 => 4
+                TargetArch.Aarch64 | TargetArch.Mips32 => 4
                 TargetArch.X86_64 | TargetArch.Wasm32 => 1
             }
             CrashTargetLayout {
@@ -1281,7 +1284,7 @@ pub fn push_crash_unwind_runtime(mut out: str, link: str, target: LlvmTarget, li
         push_windows_crash_runtime(mut out, link, target, library, mode)
         return
     }
-    if target_is_wasm(target) {
+    if target_is_wasm(target) || target_is_psp(target) {
         push_wasm_crash_stubs(mut out, link)
         return
     }

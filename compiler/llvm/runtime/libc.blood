@@ -244,7 +244,8 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
     } else {
         c_extern_unwind_attrs(t)
     }
-    let sym: str = target_c_symbol_alias(t, sig.symbol) ?? sig.symbol.clone()
+    let bare_sym: str = blood.ffi_bare_c_symbol(sig.symbol)
+    let sym: str = target_c_symbol_alias(t, bare_sym) ?? bare_sym
     let raw = RtCSig { sym, ret, params: joined, attrs }
     c_rt_sig_for_target(move raw, t)
 }

@@ -379,6 +379,17 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else if target is LlvmTarget.Wasm32Wasi {
         // Define write before the stderr helper would declare it as an external.
         push_wasi_stdio(mut out)
+    } else if target_is_psp(target) || target is LlvmTarget.MipselNone {
+        // Sony PSP uses newlib + `runtime/psp/` (no POSIX signals, mmap, or getauxval).
+        push_c_decls(
+            mut decls,
+            [
+                "printf", "dprintf", "fflush", "_exit", "malloc", "posix_memalign", "free",
+                "dup2", "snprintf", "_longjmp", "getenv", "write",
+            ],
+            target,
+        )
+        decls.push(external_global_row("@environ", "@environ = external global ptr"))
     } else {
         push_c_decls(
             mut decls,

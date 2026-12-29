@@ -249,12 +249,20 @@ priv fn print_from(p: blood.Presentation, clause: std.meta.FromClause, param_bas
 
 /// An extern op's binding is a symbol prefix (`parse_objc_extern_attr`) that `item_symbol` refuses
 /// as a quoted C symbol, so the attribute that wrote it is what the op prints.
-priv fn binding_symbol(s: str) -> bool { !(blood.ffi_binding(s) is blood.FfiBinding.Plain) }
+priv fn binding_symbol(s: str) -> bool {
+    let kind = blood.ffi_binding(s)
+    !(kind is blood.FfiBinding.Plain || kind is blood.FfiBinding.ImportStub)
+}
 
 priv fn extern_binding_attr(mut o: Out, symbol: Option<str>) {
     if symbol is .Some(value) {
         let kind = blood.ffi_binding(value)
-        if !(kind is blood.FfiBinding.Plain) {
+        if kind is blood.FfiBinding.ImportStub {
+            if blood.ffi_import_stub_parse(value) is .Some(spec) {
+                let at = punct_text(blood.Punct.At); let lp = punct_text(blood.Punct.LParen); let rp = punct_text(blood.Punct.RParen)
+                put(mut o, "${at}${blood.ffi_binding_attr(kind)}${lp}${quoted_item(spec.lib)}, ${spec.nid.to_u64()}${rp} ")
+            }
+        } else if !(kind is blood.FfiBinding.Plain) {
             let at = punct_text(blood.Punct.At); let lp = punct_text(blood.Punct.LParen); let rp = punct_text(blood.Punct.RParen)
             put(mut o, "${at}${blood.ffi_binding_attr(kind)}")
             if !(kind is blood.FfiBinding.Indirect) { put(mut o, lp); put(mut o, quoted_item(blood.ffi_binding_name(value, kind))); put(mut o, rp) }
@@ -449,7 +457,7 @@ priv fn item_sig_one(d: blood.Def, p: blood.Presentation, q: blood.Presentation,
         defer { o.names.self_scope = prev_scope }
         print_braced(d, q, value, mut o)?
     } else {
-        if body is .None && op.symbol is .Some(value) && !binding_symbol(value) { put(mut o, " ${punct_text(blood.Punct.Assign)} "); put(mut o, quoted_item(value)) }
+        if body is .None && op.symbol is .Some(value) && !binding_symbol(value) { put(mut o, " ${punct_text(blood.Punct.Assign)} "); put(mut o, quoted_item(blood.ffi_csig_symbol(value))) }
         put(mut o, punct_text(blood.Punct.Semi))
     }
 }

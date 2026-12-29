@@ -56,7 +56,7 @@ priv fn entry_test_done_open_flags(target: LlvmTarget) -> Option<i32> {
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .X86_64))
         .Aarch64Linux | .Aarch64Android =>
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .Aarch64))
-        .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi => .None
+        .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi | .MipselNone | .MipselPsp | .MipselPspKernel => .None
     }
 }
 
@@ -999,7 +999,13 @@ priv fn push_entry_prop_loop(mut out: str, dispatch_sym: UnitSym, prt: EntryProp
 /// `@__blood_environ` itself: that store is the only thing `std.rt.env_at` reads.
 priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option<UnitSym>, mut traps: TrapSiteTable) -> str fails { BodyGap } {
     let win = target_is_windows(target)
-    let out: str = "define i32 @main(i32 %argc, ptr %argv, ptr %envp) #0 {\nentry:\n"
+    let entry_fn_name = match target_profile(target).os {
+        TargetOsKind.PspUser => "@blood_psp_entry"
+        TargetOsKind.PspKernel => "@blood_psp_kernel_entry"
+        TargetOsKind.None => "@_start"
+        _ => "@main"
+    }
+    let out: str = "define i32 ${entry_fn_name}(i32 %argc, ptr %argv, ptr %envp) #0 {\nentry:\n"
     let frame_bytes: u64 = 0u64
     let frame_align: u64 = 16u64
     if win {
@@ -1304,11 +1310,17 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     out.push("\n")
     if !spec.strip_blame { push_entry_blames(mut out, spec.blames, target) }
     out.push("\n")
+    let psp_prx_ir: str = ""
+    let prof = target_profile(target)
+    if prof.is_psp() {
+        push_psp_prx_sections(mut psp_prx_ir, mut traps, "BLOOD_APP", prof.psp_mod_attribute(), spec.psp_imports)?
+    }
     push_sorted_defs(mut out, traps.sites)
     push_sorted_defs(mut out, traps.allocs)
     out.push("\n")
     out.push(body)
     out.push(main_ir)
+    out.push(psp_prx_ir)
     out.push(unit_attrs_for(unit_unwind_for(target, spec.apple_objc, spec.rt_mode), target, spec.target_attrs))
     UnitEmission { ir: out, meta }
 }

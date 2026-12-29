@@ -18,7 +18,7 @@ priv fn emit_frame_address(mut e: Emit, mut fe: FnEmitter, target: LlvmTarget, d
             emit_ir0(mut e.out, fe, fa_ir, n)
             emit_ir1(mut e.out, fe, "  ~0 = ptrtoint ptr %fa_~n to i64\n", n, dst_ssa)
         }
-        .Wasm32 => {
+        .Wasm32 | .Mips32 => {
             emit_ir1(mut e.out, fe, "  ~0 = add i64 0, 0\n", 0, dst_ssa)
         }
     }
@@ -256,7 +256,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
                         fe.traps.sites.push(decl_row("@llvm.aarch64.isb", "declare void @llvm.aarch64.isb(i32) nounwind"))
                         inst_push(mut e.out, fe, "  call void @llvm.aarch64.isb(i32 15)")
                     }
-                    .Wasm32 => ()
+                    .Wasm32 | .Mips32 => ()
                 }
                 let t = llvm_ty(m, mut e.memo, ty)
                 emit_ir3(mut e.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, d, t, s)
@@ -342,7 +342,10 @@ pub fn push_control_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan
             let tag = target_os_tag(c.target)
             match m.types[body_reg_ty(c, dst).to_u64()] {
                 BirTypeNode.Enum { def } => push_make_enum(mut e.out, mut fe, c, m, mut e.memo, dst, def, tag.to_u32(), [])?
-                _ => inst_ir2(mut e.out, fe, "  ~0 = add i8 0, ~1", reg_ssa(fe, dst), ir_id("", tag.to_u64()))
+                _ => {
+                    let raw_tag: u64 = if target_is_psp(c.target) { 4u64 } else { tag.to_u64() }
+                    inst_ir2(mut e.out, fe, "  ~0 = add i8 0, ~1", reg_ssa(fe, dst), ir_id("", raw_tag))
+                }
             }
         }
         BirOp.RtCellAddr { dst, ty, cell } => {

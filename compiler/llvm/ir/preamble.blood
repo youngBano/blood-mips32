@@ -224,7 +224,8 @@ pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget,
         RtCSig { sym, ret: "void", params: "", attrs: "" }
     } else {
         let raw_ext = extern_c_sig(m, mut memo, target, sig)?
-        if pw is PtrWidth.B32 && c_b32_needs_trap(raw_ext.params, sig.symbol) { set.push(c_decl("llvm.trap", DECL_TRAP)) }
+        let bare_sym = blood.ffi_bare_c_symbol(sig.symbol)
+        if pw is PtrWidth.B32 && c_b32_needs_trap(raw_ext.params, bare_sym) { set.push(c_decl("llvm.trap", DECL_TRAP)) }
         let ext = c_b32_abi(raw_ext, sig, pw)
         match runtime_c_sig_for(ext.sym, pw) {
             .Some(rt) if c_sig_compatible(rt, ext) => c_rt_sig_for_target(move rt, target)
@@ -428,7 +429,7 @@ priv fn c_b32_abi(move ext: RtCSig, sig: CSignature, pw: PtrWidth) -> RtCSig {
     if !(pw is PtrWidth.B32) { return ext }
     let RtCSig { sym, ret: ext_ret, params: ext_params, attrs } = move ext
     let ps = c_sig_param_spans(ext_params)
-    let Option.Some(nw) = c_b32_narrow(sig.symbol, ps.len()) else {
+    let Option.Some(nw) = c_b32_narrow(blood.ffi_bare_c_symbol(sig.symbol), ps.len()) else {
         return RtCSig { sym, ret: ext_ret, params: ext_params, attrs }
     }
     let params_buf: str = ""

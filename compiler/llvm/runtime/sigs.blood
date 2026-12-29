@@ -423,7 +423,10 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
         | LlvmTarget.Aarch64Watchos
         | LlvmTarget.Aarch64WatchosSimulator
         | LlvmTarget.Wasm32Unknown
-        | LlvmTarget.Wasm32Wasi => {
+        | LlvmTarget.Wasm32Wasi
+        | LlvmTarget.MipselNone
+        | LlvmTarget.MipselPsp
+        | LlvmTarget.MipselPspKernel => {
             let nonlazy = target_uses_nonlazybind(t)
             let jmp_buf_bytes: u64 = if t is LlvmTarget.Aarch64Linux { 320 } else { 256 }
             TargetSetjmpAbi {
@@ -638,7 +641,7 @@ pub fn rt_sig(sym: str) -> Option<RtSig> {
 /// ELF `.so` with initial-exec TLS needs static TLS space the loader may not have left. COFF
 /// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
-    if target_is_coff(target) || target_is_wasm(target) { return "thread_local" }
+    if target_is_coff(target) || target_is_wasm(target) || target_is_psp(target) { return "thread_local" }
     match mode {
         RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"
         RtMode.Library | RtMode.Shared | RtMode.Resident => "thread_local"

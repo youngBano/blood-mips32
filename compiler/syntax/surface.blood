@@ -489,11 +489,55 @@ pub fn surface_binding(s: blood.Surface, it: blood.SurfaceItem) -> str {
 /// parse, check, print and LLVM classify and strip through here, so no stage spells, accepts or
 /// re-parses a prefix on its own.
 @derive(Eq, Copy)
-pub enum FfiBinding { Plain, Address, Indirect, ObjcMsg, ObjcSuper, ObjcClass, ObjcBlock }
+pub enum FfiBinding { Plain, Address, Indirect, ObjcMsg, ObjcSuper, ObjcClass, ObjcBlock, ImportStub }
+
+/// Decoded `@import_stub("LibName", 0xNID)` binding payload paired with its C symbol.
+@derive(Eq)
+pub struct ImportStubSpec {
+    pub lib: str
+    pub nid: u32
+    pub symbol: str
+}
+
+/// Format an `@import_stub` binding string (`"import_stub:<lib>:<nid_dec>:<symbol>"`).
+pub fn ffi_import_stub_spell(lib: str, nid: u32, symbol: str) -> str {
+    "import_stub:${lib}:${nid.to_u64()}:${symbol}"
+}
+
+/// Parse an `"import_stub:<lib>:<nid_dec>:<symbol>"` binding string.
+pub fn ffi_import_stub_parse(raw: str) -> Option<ImportStubSpec> {
+    if !raw.starts_with("import_stub:") { return Option.None }
+    let rest = raw[12u64..raw.len].clone()
+    let c1: Option<u64> = Option.None
+    for i in 0u64..rest.len {
+        if rest.byte(i) == ':' { c1 = Option.Some(i); break }
+    }
+    let Option.Some(p1) = c1 else { return Option.None }
+    if p1 == 0u64 { return Option.None }
+    let lib = rest[0u64..p1].clone()
+    let after1 = rest[(p1 + 1u64)..rest.len].clone()
+    let c2: Option<u64> = Option.None
+    for i in 0u64..after1.len {
+        if after1.byte(i) == ':' { c2 = Option.Some(i); break }
+    }
+    let Option.Some(p2) = c2 else { return Option.None }
+    if p2 == 0u64 || p2 + 1u64 >= after1.len { return Option.None }
+    let nid_s = after1[0u64..p2].clone()
+    let sym = after1[(p2 + 1u64)..after1.len].clone()
+    let nid64: u64 = 0u64
+    for i in 0u64..nid_s.len {
+        let b = nid_s.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        nid64 = nid64 * 10u64 + (b - '0').to_u64()
+        if nid64 > 0xFFFF_FFFFu64 { return Option.None }
+    }
+    Option.Some(ImportStubSpec { lib, nid: nid64.to_u32(), symbol: sym })
+}
 
 /// The binding `symbol` carries, read from its prefix: `Plain` for a bare C name.
 pub fn ffi_binding(symbol: str) -> FfiBinding {
-    if symbol.starts_with("objc_class:") { FfiBinding.ObjcClass }
+    if symbol.starts_with("import_stub:") { FfiBinding.ImportStub }
+    else if symbol.starts_with("objc_class:") { FfiBinding.ObjcClass }
     else if symbol.starts_with("objc_super:") { FfiBinding.ObjcSuper }
     else if symbol.starts_with("objc_block:") { FfiBinding.ObjcBlock }
     else if symbol.starts_with("objc:") { FfiBinding.ObjcMsg }
@@ -512,6 +556,7 @@ pub fn ffi_binding_prefix(kind: FfiBinding) -> str {
         FfiBinding.ObjcSuper => "objc_super:",
         FfiBinding.ObjcClass => "objc_class:",
         FfiBinding.ObjcBlock => "objc_block:",
+        FfiBinding.ImportStub => "import_stub:",
     }
 }
 
@@ -525,6 +570,7 @@ pub fn ffi_binding_attr(kind: FfiBinding) -> str {
         FfiBinding.ObjcSuper => "objc_super",
         FfiBinding.ObjcClass => "objc_class",
         FfiBinding.ObjcBlock => "objc_block",
+        FfiBinding.ImportStub => "import_stub",
     }
 }
 
@@ -536,6 +582,7 @@ pub fn ffi_binding_of_attr(attr: str) -> Option<FfiBinding> {
     else if attr == "objc_super" { Option.Some(FfiBinding.ObjcSuper) }
     else if attr == "objc_class" { Option.Some(FfiBinding.ObjcClass) }
     else if attr == "objc_block" { Option.Some(FfiBinding.ObjcBlock) }
+    else if attr == "import_stub" { Option.Some(FfiBinding.ImportStub) }
     else { Option.None }
 }
 
@@ -550,9 +597,25 @@ pub fn ffi_binding_name(symbol: str, kind: FfiBinding) -> str {
     if p.len == 0 || !symbol.starts_with(p) { symbol.clone() } else { symbol[p.len..symbol.len].clone() }
 }
 
-/// The symbol a BIR `CSignature` carries: `@c_symbol("name")` stores a prefix but the call is the
-/// bare C name, while `objc:`, `objc_super:`, `objc_class:` and `indirect:` leave the symbol
-/// verbatim because the emitter reads the binding back from it.
+/// The bare C symbol name carried by `symbol`, stripping `@c_symbol("name")` and
+/// `@import_stub("lib", nid)` metadata prefixes.
+pub fn ffi_bare_c_symbol(symbol: str) -> str {
+    let kind = ffi_binding(symbol)
+    if kind is FfiBinding.Address {
+        ffi_binding_name(symbol, FfiBinding.Address)
+    } else if kind is FfiBinding.ImportStub {
+        match ffi_import_stub_parse(symbol) {
+            Option.Some(spec) => spec.symbol
+            Option.None => symbol.clone()
+        }
+    } else {
+        symbol.clone()
+    }
+}
+
+/// The symbol a BIR `CSignature` carries: `@c_symbol("name")` strips its prefix to the bare C
+/// name, while `objc:`, `objc_super:`, `objc_class:`, `indirect:` and `import_stub:` leave the
+/// symbol verbatim so downstream emitters (including sealed `std` units) can read the metadata.
 pub fn ffi_csig_symbol(symbol: str) -> str {
     if ffi_binding(symbol) is FfiBinding.Address { ffi_binding_name(symbol, FfiBinding.Address) } else { symbol.clone() }
 }

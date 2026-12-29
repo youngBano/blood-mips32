@@ -190,6 +190,10 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
         if params.len() == 0 || !(params[0] is ForeignParam.C { param: compiler.CParam.Int { scalar: compiler.BirScalar.U64 } }) { fail ForeignRefused { at: ForeignAt.Param { index: 0 }, need: ForeignNeed.Indirect } }
         if op.variadic_from is Option.Some { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Indirect } }
         compiler.FfiKind.Indirect
+    } else if binding is blood.FfiBinding.ImportStub {
+        let .Some(stub) = blood.ffi_import_stub_parse(symbol) else { fail whole }
+        if !blood.c_symbol_ok(stub.symbol) { fail whole }
+        compiler.FfiKind.Plain
     } else { match foreign_check_objc(binding, symbol, params, ret, errno, op.variadic_from)? {
         .Some(value) => value
         .None => if symbol == FOREIGN_RUNTIME_ARG { compiler.FfiKind.RuntimeArg } else if blood.c_symbol_ok(symbol) { compiler.FfiKind.Plain } else { fail whole }

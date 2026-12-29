@@ -173,7 +173,7 @@ priv fn loc_section_name(target: LlvmTarget) -> Option<str> {
     match p.obj_format {
         .MachO => Option.Some("__TEXT,__blood_loc,cstring_literals"),
         .Elf => Option.Some(".blood_loc"),
-        .Coff | .Wasm => Option.None,
+        .Coff | .Wasm | .Elf32Mips => Option.None,
     }
 }
 
@@ -207,17 +207,17 @@ priv fn site_section_parts(sym: str, target: LlvmTarget) -> (str, str) {
             ("$$${raw} = comdat any\n", ", section \"$sec\", comdat")
         }
         .MachO => ("", ", section \"$sec\""),
-        .Coff | .Wasm => ("", ""),
+        .Coff | .Wasm | .Elf32Mips => ("", ""),
     }
 }
 
 /// Whether `target` emits [[SITE_FN_OFF_ABS]] plus a trailing owner `ptr` instead of a PC-relative
 /// `owner - site` subtraction. x86-64 Mach-O rejects `A - B` when `A` is undefined in the object,
-/// and function shards declare `@.fn_*` blame strings as `external hidden` (defined in the entry
-/// or metadata unit so body objects stay independent of function labels).
+/// and Sony PSP PRX (`psp-prxgen`) truncates `R_MIPS_PC32` (248) into an unsupported PRX reloc type,
+/// so both emit an absolute pointer relocation instead.
 priv fn site_uses_abs_owner(target: LlvmTarget) -> bool {
     let p = target_profile(target)
-    p.obj_format is .MachO && p.arch is .X86_64
+    (p.obj_format is .MachO && p.arch is .X86_64) || p.is_psp()
 }
 
 /// Shared anonymous trap-site symbol emitted under `LocateMode.Strip`.

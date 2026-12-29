@@ -57,20 +57,88 @@ priv fn decode_attr_string(spelling: str) -> Option<str> {
     string_frame_text(spelling, frame)
 }
 
+/// Parse an unsigned 32-bit integer literal (`0x...`, `0X...`, or decimal; optional `_` and `u32`).
+priv fn decode_attr_u32(spelling: str) -> Option<u32> {
+    let s = if spelling.ends_with("u32") { spelling[0u64..(spelling.len - 3u64)].clone() } else { spelling.clone() }
+    if s.len == 0u64 { return .None }
+    let hex = s.starts_with("0x") || s.starts_with("0X")
+    let start: u64 = if hex { 2u64 } else { 0u64 }
+    if start >= s.len { return .None }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in start..s.len {
+        let b = s.byte(i)
+        if b == '_' { continue }
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if hex && b >= 'a' && b <= 'f' {
+            10u64 + (b - 'a').to_u64()
+        } else if hex && b >= 'A' && b <= 'F' {
+            10u64 + (b - 'A').to_u64()
+        } else {
+            return .None
+        }
+        val = val * (if hex { 16u64 } else { 10u64 }) + d
+        if val > 0xFFFF_FFFFu64 { return .None }
+        digits = digits + 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(val.to_u32())
+}
+
+/// Validate a library name argument in `@import_stub("LibName", 0xNID)`.
+priv fn import_stub_lib_ok(lib: str) -> bool {
+    if lib.len == 0u64 { return false }
+    for i in 0u64..lib.len {
+        let b = lib.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 || b == ':' || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
 /// Scan an extern op's attributes for `@objc("sel:")`, `@objc_super("sel:")`, `@objc_class("Cls")`,
-/// `@c_symbol("name")` or `@indirect`. Which attributes these are, what they store and how their
-/// argument is read all come from `FfiBinding`, the one extern-binding grammar.
+/// `@c_symbol("name")`, `@import_stub("Lib", 0xNID)` or `@indirect`. Which attributes these are,
+/// what they store and how their argument is read all come from `FfiBinding`, the one extern-binding grammar.
 pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExternAttr fails { Rejected } {
     let binding: Option<str> = Option.None
     let attr_lo: Option<u32> = .None
     let rest: Vec<SurfaceAttr> = []
     for a in attrs {
         if ffi_binding_of_attr(a.path) is Option.Some(kind) {
-            if binding is Option.Some { fail parse_gap(a.span.lo, "at most one @objc, @objc_super, @objc_class, @objc_block, @c_symbol or @indirect per extern op") }
+            if binding is Option.Some { fail parse_gap(a.span.lo, "at most one @objc, @objc_super, @objc_class, @objc_block, @c_symbol, @import_stub or @indirect per extern op") }
             attr_lo = .Some(a.span.lo)
             if kind is FfiBinding.Indirect {
                 if a.args.len() != 0 { fail parse_gap(a.span.lo, "@indirect takes no arguments") }
                 binding = Option.Some(ffi_binding_prefix(kind))
+            } else if kind is FfiBinding.ImportStub {
+                if a.args.len() != 2 || a.args[0].key != "" || a.args[1].key != "" {
+                    fail parse_gap(a.span.lo, "@import_stub expects (\"LibName\", 0xNID)")
+                }
+                let idx0 = a.args[0].value.index()
+                let idx1 = a.args[1].value.index()
+                if idx0 >= tree.exprs.len() || idx1 >= tree.exprs.len() {
+                    fail parse_gap(a.span.lo, "@import_stub expects a library string literal and a u32 NID literal")
+                }
+                let e0 = tree.exprs[idx0]
+                let e1 = tree.exprs[idx1]
+                let lib_dec: Option<str> = match e0.kind {
+                    SurfaceExprKind.Lit { spelling } => decode_attr_string(spelling)
+                    _ => .None
+                }
+                let .Some(lib_name) = lib_dec else {
+                    fail parse_gap(e0.span.lo, "@import_stub first argument must be a plain string literal")
+                }
+                if !import_stub_lib_ok(lib_name) {
+                    fail parse_gap(e0.span.lo, "invalid @import_stub library name `$lib_name`")
+                }
+                let nid_dec: Option<u32> = match e1.kind {
+                    SurfaceExprKind.Lit { spelling } => decode_attr_u32(spelling)
+                    _ => .None
+                }
+                let .Some(nid_val) = nid_dec else {
+                    fail parse_gap(e1.span.lo, "@import_stub second argument must be a u32 integer literal")
+                }
+                binding = Option.Some("import_stub:${lib_name}:${nid_val.to_u64()}:")
             } else {
                 if a.args.len() != 1 || a.args[0].key != "" { fail parse_gap(a.span.lo, "@${a.path} expects one string literal") }
                 let idx = a.args[0].value.index()

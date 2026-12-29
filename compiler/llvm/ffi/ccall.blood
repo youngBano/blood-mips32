@@ -745,12 +745,13 @@ priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut 
             callee_ov = sj.setjmp_sym
         }
     }
+    let raw_sym: str = blood.ffi_bare_c_symbol(sig.symbol)
     if fn_ptr.len() == 0 && callee_ov.len() == 0 {
-        if target_c_symbol_alias(c.target, sig.symbol) is Option.Some(alias) {
+        if target_c_symbol_alias(c.target, raw_sym) is Option.Some(alias) {
             callee_ov = alias
         }
     }
-    let callee_sym: view str = if callee_ov.len() > 0 { callee_ov } else { sig.symbol }
+    let callee_sym: view str = if callee_ov.len() > 0 { callee_ov } else { raw_sym }
     // On a 32-bit target a raw `i64` pointer, `size_t` or `int` operand and a 64-bit result take
     // their C word, by the one table the declaration narrows by too, so the `declare` and this
     // `call` agree on every type.
@@ -1002,16 +1003,17 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     if sig.kind is FfiKind.Block { c_objc_block_make(mut out, mut fe, c, m, mut memo, dst, sig, args)?; return }
     let objc_sel = objc_sel_of(sig)
     let objc_super_sel = objc_super_sel_of(sig)
+    let bare_sym: str = blood.ffi_bare_c_symbol(sig.symbol)
     let alias_ov: str = if sig.kind is FfiKind.Indirect || objc_super_sel is Option.Some || objc_sel is Option.Some {
         ""
     } else {
-        target_c_symbol_alias(c.target, sig.symbol) ?? ""
+        target_c_symbol_alias(c.target, bare_sym) ?? ""
     }
     let missing_sym: view str = if sig.kind is FfiKind.Indirect { "" }
         else if objc_super_sel is Option.Some { "objc_msgSendSuper2" }
         else if objc_sel is Option.Some { "objc_msgSend" }
         else if alias_ov.len() > 0 { alias_ov }
-        else { sig.symbol }
+        else { bare_sym }
     if missing_sym.len() > 0 && target_lacks_c_symbol(c.target, missing_sym) {
         c_emit_missing_sym(mut out, mut fe, c, m, mut memo, dst, errno, sig.ret, missing_sym); return
     }

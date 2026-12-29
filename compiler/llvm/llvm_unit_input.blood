@@ -109,6 +109,8 @@ pub struct ConstUnitInput {
     target: str, sym: UnitSym, zeroed: bool, ty: u32, types: Vec<BirTypeNode>,
     structs: Vec<UnitStructDef>, enums: Vec<UnitEnumDef>, align: u64,
     bytes: Vec<u8>, ptrs: Vec<ConstPtr>, side: Vec<ConstSideRow>, strings: Vec<ConstStr>,
+    section: Option<str> = Option.None,
+    used: bool = false,
 }
 
 priv fn check_const_ptrs(ptrs: Vec<ConstPtr>, bytes_len: u64, pw: u64, kind: str) fails { BodyGap } {

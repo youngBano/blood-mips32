@@ -469,10 +469,19 @@ priv fn emit_bundle_base_roots(
             for c in cases { ids.push(c.unit_id) }
         }
     }
+    let skip_print_rt = prog.entry_abi is compiler.EntryAbi.Library
     for r in prog.runtime {
+        if skip_print_rt {
+            if blood.link.rt_need_of(r.name) is .Some(need) && blood.link.rt_is_print_need(need) { continue }
+        }
         if r.unit_index < n { rows.push(r.unit_index) } else { ok = false }
     }
-    for uid in prog.rt_by_name.values_view() { ids.push(uid) }
+    for rname in prog.rt_by_name.keys_view() {
+        if skip_print_rt {
+            if blood.link.rt_need_of(rname) is .Some(need) && blood.link.rt_is_print_need(need) { continue }
+        }
+        if prog.rt_by_name.lookup(rname) is .Some(uid) { ids.push(uid) }
+    }
     for uid in prog.native_roots { ids.push(uid) }
     ok
 }

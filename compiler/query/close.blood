@@ -370,7 +370,12 @@ fn close_baked_const<R: blood_core.Reads>(mut ctx: R, id: blood_core.DefId) -> b
     if item.def != sig_identity(id) { fail blood_core.ReadFault.Inconsistent }
     let by = close_name(mut ctx, id)?
     let symbol = close_symbol(DevKey { id }, qualified_name(mut ctx, by)?, item.def)
-    blood.Baked { def: item.def, ty: item.ty, refs: item.refs, nodes: item.nodes, root: item.root, symbol: .Some(symbol) }
+    let d = reflect_read(mut ctx, id)?
+    let (align, section, used): (u32, Option<str>, bool) = match d.def.kind {
+        blood.DefKind.Const { align, section, used, .. } => (align, section, used)
+        _ => (0u32, Option.None, false)
+    }
+    blood.Baked { def: item.def, ty: item.ty, refs: item.refs, nodes: item.nodes, root: item.root, symbol: .Some(symbol), align, section, used }
 }
 
 fn close_nominals<R: blood_core.Reads + FrontReads>(mut ctx: R, mut rows: SigsView, keys: Vec<blood.link.CanonInstKey>) fails { blood_core.ReadFault } {

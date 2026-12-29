@@ -262,6 +262,16 @@ priv fn emit_entry_cache_key(prog: blood.query.ClosedBundle, const_by_hash: Map<
         bind.Pack.pack(rt_table, mut buf.items); bind.Pack.pack(target_attrs, mut buf.items)
         buf.push(if flags.arena is ArenaUse.Used { 1u8 } else { 0u8 }); buf.push(if flags.process is blood.link.ProcessUse.Used { 1u8 } else { 0u8 })
         buf.push(if flags.arena_pre_adopt { 1u8 } else { 0u8 }); buf.push(if apple_objc { 1u8 } else { 0u8 })
+        if compiler.target_from_triple(prog.target) is Option.Some(t_llvm) && compiler.target_profile(t_llvm).is_psp() {
+            let psp_imps = emit_collect_psp_imports(prog)
+            bind.Pack.pack(psp_imps.len(), mut buf.items)
+            for im in psp_imps {
+                bind.Pack.pack(im.lib, mut buf.items)
+                bind.Pack.pack(im.nid, mut buf.items)
+                bind.Pack.pack(im.symbol, mut buf.items)
+                bind.Pack.pack(im.argc, mut buf.items)
+            }
+        }
         match prog.const_trap {
             blood.query.ConstTrap.None => buf.push(0u8)
             blood.query.ConstTrap.Trapped { trap } => { buf.push(1u8); bind.Pack.pack(trap.kind, mut buf.items); bind.Pack.pack(trap.def, mut buf.items); bind.Pack.pack(trap.expr, mut buf.items) }
