@@ -1,0 +1,757 @@
+/// Pure-Blood IEEE-754 O32 math & soft-FP64 + 64-bit shift builtins for MIPS32 `-msingle-float`.
+///
+/// Zero `libm.a`, zero `libgcc.a`. All `f64` routines operate on raw `u64` IEEE-754 bit patterns
+/// (passed in `$a0:$a1` / `$a2:$a3` and returned in `$v0:$v1` under O32 `-msingle-float`), while
+/// `f32` routines take `f32` (`$f12`, `$f14` -> `$f0`) and manipulate bits via `to_bits`/`from_bits`
+/// so they never emit recursive libcalls or COP1 double instructions.
+namespace psp_bare_rt;
+
+// ===========================================================================
+// 1. 64-bit Integer Shift Builtins (O32: val=$a0:$a1, shift=$a2 -> $v0:$v1)
+// ===========================================================================
+
+@export("__ashldi3")
+pub fn __ashldi3(a: u64, shift: i32) -> u64 {
+    let s = (shift.to_u32() & 63u32)
+    if s == 0u32 { return a }
+    let lo = (a & 0xFFFF_FFFFu64).to_u32()
+    let hi = ((a >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    if s >= 32u32 {
+        let nhi = lo << (s - 32u32)
+        (nhi.to_u64() << 32u64)
+    } else {
+        let nlo = lo << s
+        let nhi = (hi << s) | (lo >> (32u32 - s))
+        (nhi.to_u64() << 32u64) | nlo.to_u64()
+    }
+}
+
+@export("__lshrdi3")
+pub fn __lshrdi3(a: u64, shift: i32) -> u64 {
+    let s = (shift.to_u32() & 63u32)
+    if s == 0u32 { return a }
+    let lo = (a & 0xFFFF_FFFFu64).to_u32()
+    let hi = ((a >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    if s >= 32u32 {
+        (hi >> (s - 32u32)).to_u64()
+    } else {
+        let nlo = (lo >> s) | (hi << (32u32 - s))
+        let nhi = hi >> s
+        (nhi.to_u64() << 32u64) | nlo.to_u64()
+    }
+}
+
+@export("__ashrdi3")
+pub fn __ashrdi3(a: i64, shift: i32) -> i64 {
+    let s = (shift.to_u32() & 63u32)
+    if s == 0u32 { return a }
+    let u = a.to_u64()
+    let lo = (u & 0xFFFF_FFFFu64).to_u32()
+    let hi = ((u >> 32u64) & 0xFFFF_FFFFu64).to_u32().to_i32()
+    if s >= 32u32 {
+        let nlo = (hi >> (s - 32u32).to_i32()).to_u32()
+        let nhi = if hi < 0i32 { 0xFFFF_FFFFu32 } else { 0u32 }
+        ((nhi.to_u64() << 32u64) | nlo.to_u64()).to_i64()
+    } else {
+        let nlo = (lo >> s) | (hi.to_u32() << (32u32 - s))
+        let nhi = (hi >> s.to_i32()).to_u32()
+        ((nhi.to_u64() << 32u64) | nlo.to_u64()).to_i64()
+    }
+}
+
+// ===========================================================================
+// 2. Pure-Blood O32 Single-Precision Math (`floorf`, `ceilf`, `truncf`, `fmodf`)
+// ===========================================================================
+
+@export("truncf")
+pub fn truncf(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32() - 127i32
+    if exp < 0i32 {
+        return f32.from_bits(bits & 0x8000_0000u32)
+    }
+    if exp >= 23i32 {
+        return x
+    }
+    let frac_mask = 0x007F_FFFFu32 >> exp.to_u32()
+    f32.from_bits(bits & ~frac_mask)
+}
+
+@export("floorf")
+pub fn floorf(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let sign = bits & 0x8000_0000u32
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32() - 127i32
+    if exp >= 23i32 { return x }
+    if exp < 0i32 {
+        if (bits & 0x7FFF_FFFFu32) == 0u32 { return x }
+        return if sign != 0u32 { f32.from_bits(0xBF80_0000u32) } else { f32.from_bits(0u32) }
+    }
+    let frac_mask = 0x007F_FFFFu32 >> exp.to_u32()
+    if (bits & frac_mask) == 0u32 { return x }
+    let base = bits & ~frac_mask
+    if sign != 0u32 {
+        f32.from_bits(base + (1u32 << (23i32 - exp).to_u32()))
+    } else {
+        f32.from_bits(base)
+    }
+}
+
+@export("ceilf")
+pub fn ceilf(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let sign = bits & 0x8000_0000u32
+    let exp = ((bits >> 23u32) & 0xFFu32).to_i32() - 127i32
+    if exp >= 23i32 { return x }
+    if exp < 0i32 {
+        if (bits & 0x7FFF_FFFFu32) == 0u32 { return x }
+        return if sign != 0u32 { f32.from_bits(0x8000_0000u32) } else { f32.from_bits(0x3F80_0000u32) }
+    }
+    let frac_mask = 0x007F_FFFFu32 >> exp.to_u32()
+    if (bits & frac_mask) == 0u32 { return x }
+    let base = bits & ~frac_mask
+    if sign == 0u32 {
+        f32.from_bits(base + (1u32 << (23i32 - exp).to_u32()))
+    } else {
+        f32.from_bits(base)
+    }
+}
+
+@export("fmodf")
+pub fn fmodf(x: f32, y: f32) -> f32 {
+    let ux = x.to_bits()
+    let uy = y.to_bits()
+    let sx = ux & 0x8000_0000u32
+    let ax = ux & 0x7FFF_FFFFu32
+    let ay = uy & 0x7FFF_FFFFu32
+    // NaN, x == Inf, or y == 0 -> qNaN
+    if ax >= 0x7F80_0000u32 || ay > 0x7F80_0000u32 || ay == 0u32 {
+        return f32.from_bits(0x7FC0_0000u32)
+    }
+    if ax < ay { return x }
+    if ax == ay { return f32.from_bits(sx) }
+
+    // Unpack x -> (ex, mx) with implicit bit at bit 23.
+    let ex: i32 = (ax >> 23u32).to_i32()
+    let mx: u32 = if ex == 0i32 {
+        let m = ax
+        let e = 1i32
+        while (m & 0x0080_0000u32) == 0u32 { m = m << 1u32; e -= 1i32 }
+        ex = e
+        m
+    } else {
+        (ax & 0x007F_FFFFu32) | 0x0080_0000u32
+    }
+
+    // Unpack y -> (ey, my) with implicit bit at bit 23.
+    let ey: i32 = (ay >> 23u32).to_i32()
+    let my: u32 = if ey == 0i32 {
+        let m = ay
+        let e = 1i32
+        while (m & 0x0080_0000u32) == 0u32 { m = m << 1u32; e -= 1i32 }
+        ey = e
+        m
+    } else {
+        (ay & 0x007F_FFFFu32) | 0x0080_0000u32
+    }
+
+    // Binary long division: reduce mx mod my across (ex - ey) steps.
+    let n = ex - ey
+    while n > 0i32 {
+        if mx >= my { mx -= my }
+        if mx == 0u32 { return f32.from_bits(sx) }
+        mx = mx << 1u32
+        n -= 1i32
+    }
+    if mx >= my { mx -= my }
+    if mx == 0u32 { return f32.from_bits(sx) }
+
+    // Re-normalize (ey, mx).
+    let er = ey
+    while (mx & 0x0080_0000u32) == 0u32 {
+        mx = mx << 1u32
+        er -= 1i32
+    }
+    if er > 0i32 {
+        f32.from_bits(sx | (er.to_u32() << 23u32) | (mx & 0x007F_FFFFu32))
+    } else {
+        let sh = (1i32 - er).to_u32()
+        f32.from_bits(sx | (if sh >= 32u32 { 0u32 } else { mx >> sh }))
+    }
+}
+
+// ===========================================================================
+// 3. Pure-Blood IEEE-754 Soft-FP64 Math (`floor`, `ceil`, `trunc`, `fmod`, `sqrt`)
+//    All arguments/returns are raw `u64` bit patterns (O32 `$a0:$a1` / `$a2:$a3` -> `$v0:$v1`).
+// ===========================================================================
+
+priv const F64_SIGN: u64 = 0x8000_0000_0000_0000u64
+priv const F64_ABS: u64  = 0x7FFF_FFFF_FFFF_FFFFu64
+priv const F64_EXP: u64  = 0x7FF0_0000_0000_0000u64
+priv const F64_FRAC: u64 = 0x000F_FFFF_FFFF_FFFFu64
+priv const F64_IMP: u64  = 0x0010_0000_0000_0000u64
+priv const F64_QNAN: u64 = 0x7FF8_0000_0000_0000u64
+
+@export("trunc")
+pub fn trunc_f64(bits: u64) -> u64 {
+    let exp = (((bits >> 52u64) & 0x7FFu64).to_i32()) - 1023i32
+    if exp < 0i32 { return bits & F64_SIGN }
+    if exp >= 52i32 { return bits }
+    let frac_mask = F64_FRAC >> exp.to_u64()
+    bits & ~frac_mask
+}
+
+@export("floor")
+pub fn floor_f64(bits: u64) -> u64 {
+    let sign = bits & F64_SIGN
+    let exp = (((bits >> 52u64) & 0x7FFu64).to_i32()) - 1023i32
+    if exp >= 52i32 { return bits }
+    if exp < 0i32 {
+        if (bits & F64_ABS) == 0u64 { return bits }
+        return if sign != 0u64 { 0xBFF0_0000_0000_0000u64 } else { 0u64 }
+    }
+    let frac_mask = F64_FRAC >> exp.to_u64()
+    if (bits & frac_mask) == 0u64 { return bits }
+    let base = bits & ~frac_mask
+    if sign != 0u64 {
+        base + (1u64 << (52i32 - exp).to_u64())
+    } else {
+        base
+    }
+}
+
+@export("ceil")
+pub fn ceil_f64(bits: u64) -> u64 {
+    let sign = bits & F64_SIGN
+    let exp = (((bits >> 52u64) & 0x7FFu64).to_i32()) - 1023i32
+    if exp >= 52i32 { return bits }
+    if exp < 0i32 {
+        if (bits & F64_ABS) == 0u64 { return bits }
+        return if sign != 0u64 { F64_SIGN } else { 0x3FF0_0000_0000_0000u64 }
+    }
+    let frac_mask = F64_FRAC >> exp.to_u64()
+    if (bits & frac_mask) == 0u64 { return bits }
+    let base = bits & ~frac_mask
+    if sign == 0u64 {
+        base + (1u64 << (52i32 - exp).to_u64())
+    } else {
+        base
+    }
+}
+
+@export("fmod")
+pub fn fmod_f64(ux: u64, uy: u64) -> u64 {
+    let sx = ux & F64_SIGN
+    let ax = ux & F64_ABS
+    let ay = uy & F64_ABS
+    if ax >= F64_EXP || ay > F64_EXP || ay == 0u64 { return F64_QNAN }
+    if ax < ay { return ux }
+    if ax == ay { return sx }
+
+    let ex: i32 = ((ax >> 52u64) & 0x7FFu64).to_i32()
+    let mx: u64 = if ex == 0i32 {
+        let m = ax
+        let e = 1i32
+        while (m & F64_IMP) == 0u64 { m = m << 1u64; e -= 1i32 }
+        ex = e
+        m
+    } else {
+        (ax & F64_FRAC) | F64_IMP
+    }
+
+    let ey: i32 = ((ay >> 52u64) & 0x7FFu64).to_i32()
+    let my: u64 = if ey == 0i32 {
+        let m = ay
+        let e = 1i32
+        while (m & F64_IMP) == 0u64 { m = m << 1u64; e -= 1i32 }
+        ey = e
+        m
+    } else {
+        (ay & F64_FRAC) | F64_IMP
+    }
+
+    let n = ex - ey
+    while n > 0i32 {
+        if mx >= my { mx -= my }
+        if mx == 0u64 { return sx }
+        mx = mx << 1u64
+        n -= 1i32
+    }
+    if mx >= my { mx -= my }
+    if mx == 0u64 { return sx }
+
+    let er = ey
+    while (mx & F64_IMP) == 0u64 {
+        mx = mx << 1u64
+        er -= 1i32
+    }
+    if er > 0i32 {
+        sx | (er.to_u64() << 52u64) | (mx & F64_FRAC)
+    } else {
+        let sh = (1i32 - er).to_u64()
+        sx | (if sh >= 64u64 { 0u64 } else { mx >> sh })
+    }
+}
+
+@export("sqrt")
+pub fn sqrt_f64(bits: u64) -> u64 {
+    let sign = bits & F64_SIGN
+    let ax = bits & F64_ABS
+    // +0 / -0 -> itself
+    if ax == 0u64 { return bits }
+    // NaN -> qNaN
+    if ax > F64_EXP { return F64_QNAN }
+    // Negative non-zero -> qNaN
+    if sign != 0u64 { return F64_QNAN }
+    // +Inf -> +Inf
+    if ax == F64_EXP { return bits }
+
+    let e: i32 = ((ax >> 52u64) & 0x7FFu64).to_i32()
+    let m: u64 = if e == 0i32 {
+        let mv = ax
+        let ev = 1i32
+        while (mv & F64_IMP) == 0u64 { mv = mv << 1u64; ev -= 1i32 }
+        e = ev
+        mv
+    } else {
+        (ax & F64_FRAC) | F64_IMP
+    }
+
+    // Shift exponent to unbiased; if odd, double significand so exponent is even.
+    let eu = e - 1023i32
+    if (eu & 1i32) != 0i32 {
+        m = m << 1u64
+        eu -= 1i32
+    }
+    let er = (eu >> 1i32) + 1023i32
+
+    // Bit-by-bit square root producing 54 bits (53 significand + 1 round bit) + sticky remainder.
+    // m is in [2^52, 2^54). Shift left by 1 so bit 54..53 aligns with q^2.
+    let q: u64 = 0u64
+    let s: u64 = 0u64
+    let r: u64 = 0x0020_0000_0000_0000u64 // 2^53
+    let rem: u64 = m << 1u64
+    while r != 0u64 {
+        let t = s + r
+        if t <= rem {
+            s = t + r
+            rem -= t
+            q += r
+        }
+        rem = rem << 1u64
+        r = r >> 1u64
+    }
+    // Round-to-nearest-even: q has 54 bits (bit 53 = implicit 1, bit 0 = round bit).
+    let sticky = if rem != 0u64 { 1u64 } else { 0u64 }
+    let round_bit = q & 1u64
+    let sig = q >> 1u64
+    if round_bit != 0u64 && (sticky != 0u64 || (sig & 1u64) != 0u64) {
+        sig += 1u64
+        if sig == (F64_IMP << 1u64) {
+            sig = sig >> 1u64
+            er += 1i32
+        }
+    }
+    (er.to_u64() << 52u64) | (sig & F64_FRAC)
+}
+
+// ===========================================================================
+// 4. Pure-Blood Soft-FP64 Comparisons, Arithmetic & Conversions (Zero libgcc.a)
+// ===========================================================================
+
+priv fn df_is_nan(a: u64) -> bool { (a & F64_ABS) > F64_EXP }
+
+priv fn df_cmp(a: u64, b: u64, nan_ret: i32) -> i32 {
+    if df_is_nan(a) || df_is_nan(b) { return nan_ret }
+    if ((a | b) & F64_ABS) == 0u64 { return 0i32 }
+    if a == b { return 0i32 }
+    let sa = (a & F64_SIGN) != 0u64
+    let sb = (b & F64_SIGN) != 0u64
+    if sa != sb { return if sa { -1i32 } else { 1i32 } }
+    if sa {
+        if a > b { -1i32 } else { 1i32 }
+    } else {
+        if a < b { -1i32 } else { 1i32 }
+    }
+}
+
+@export("__nedf2") pub fn __nedf2(a: u64, b: u64) -> i32 { df_cmp(a, b, 1i32) }
+@export("__ltdf2") pub fn __ltdf2(a: u64, b: u64) -> i32 { df_cmp(a, b, 1i32) }
+@export("__ledf2") pub fn __ledf2(a: u64, b: u64) -> i32 { df_cmp(a, b, 1i32) }
+@export("__gtdf2") pub fn __gtdf2(a: u64, b: u64) -> i32 { df_cmp(a, b, -1i32) }
+@export("__gedf2") pub fn __gedf2(a: u64, b: u64) -> i32 { df_cmp(a, b, -1i32) }
+
+priv fn df_pack_round(sign: u64, exp: i32, sig: u64, sticky_in: u64) -> u64 {
+    // sig is positioned with implicit 1 at bit 55 (3 guard/round/sticky bits at 2..0).
+    let e = exp
+    let m = sig | (if sticky_in != 0u64 { 1u64 } else { 0u64 })
+    if m == 0u64 { return sign }
+    while (m & 0x0100_0000_0000_0000u64) != 0u64 {
+        let st = m & 1u64
+        m = (m >> 1u64) | st
+        e += 1i32
+    }
+    while (m & 0x0080_0000_0000_0000u64) == 0u64 {
+        m = m << 1u64
+        e -= 1i32
+    }
+    if e <= 0i32 {
+        let sh = (1i32 - e).to_u64()
+        if sh >= 56u64 { return sign }
+        let lost = if (m & ((1u64 << sh) - 1u64)) != 0u64 { 1u64 } else { 0u64 }
+        m = (m >> sh) | lost
+        e = 0i32
+    }
+    // Round to nearest even on low 3 bits (bit 2 = half, bits 1..0 = sticky).
+    let grs = m & 7u64
+    let res = m >> 3u64
+    if grs > 4u64 || (grs == 4u64 && (res & 1u64) != 0u64) {
+        res += 1u64
+        if e == 0i32 && res == F64_IMP {
+            e = 1i32
+        } else if res == (F64_IMP << 1u64) {
+            res = res >> 1u64
+            e += 1i32
+        }
+    }
+    if e >= 2047i32 { return sign | F64_EXP }
+    sign | (e.to_u64() << 52u64) | (res & F64_FRAC)
+}
+
+@export("__adddf3")
+pub fn __adddf3(a: u64, b: u64) -> u64 {
+    if df_is_nan(a) || df_is_nan(b) { return F64_QNAN }
+    let sa = a & F64_SIGN
+    let sb = b & F64_SIGN
+    let aa = a & F64_ABS
+    let ab = b & F64_ABS
+    if aa == F64_EXP {
+        if ab == F64_EXP && sa != sb { return F64_QNAN }
+        return a
+    }
+    if ab == F64_EXP { return b }
+    if aa == 0u64 {
+        if ab == 0u64 { return if sa == sb { sa } else { 0u64 } }
+        return b
+    }
+    if ab == 0u64 { return a }
+
+    // Ensure |a| >= |b|.
+    let x = a
+    let y = b
+    if ab > aa { x = b; y = a }
+    let sx = x & F64_SIGN
+    let sy = y & F64_SIGN
+    let ax = x & F64_ABS
+    let ay = y & F64_ABS
+
+    let ex: i32 = ((ax >> 52u64) & 0x7FFu64).to_i32()
+    let mx: u64 = if ex == 0i32 { ex = 1i32; (ax & F64_FRAC) << 3u64 } else { ((ax & F64_FRAC) | F64_IMP) << 3u64 }
+    let ey: i32 = ((ay >> 52u64) & 0x7FFu64).to_i32()
+    let my: u64 = if ey == 0i32 { ey = 1i32; (ay & F64_FRAC) << 3u64 } else { ((ay & F64_FRAC) | F64_IMP) << 3u64 }
+
+    let diff = (ex - ey).to_u64()
+    if diff > 0u64 {
+        if diff >= 56u64 {
+            my = if my != 0u64 { 1u64 } else { 0u64 }
+        } else {
+            let lost = if (my & ((1u64 << diff) - 1u64)) != 0u64 { 1u64 } else { 0u64 }
+            my = (my >> diff) | lost
+        }
+    }
+
+    if sx == sy {
+        df_pack_round(sx, ex, mx + my, 0u64)
+    } else {
+        if mx == my { return 0u64 }
+        df_pack_round(sx, ex, mx - my, 0u64)
+    }
+}
+
+@export("__subdf3")
+pub fn __subdf3(a: u64, b: u64) -> u64 {
+    __adddf3(a, b ^ F64_SIGN)
+}
+
+priv fn u64_mul_wide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xFFFF_FFFFu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xFFFF_FFFFu64
+    let b1 = b >> 32u64
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32u64) + (p01 & 0xFFFF_FFFFu64) + (p10 & 0xFFFF_FFFFu64)
+    let lo = (p00 & 0xFFFF_FFFFu64) | (mid << 32u64)
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
+    (lo, hi)
+}
+
+@export("__muldf3")
+pub fn __muldf3(a: u64, b: u64) -> u64 {
+    if df_is_nan(a) || df_is_nan(b) { return F64_QNAN }
+    let sign = (a ^ b) & F64_SIGN
+    let aa = a & F64_ABS
+    let ab = b & F64_ABS
+    if aa == F64_EXP || ab == F64_EXP {
+        if aa == 0u64 || ab == 0u64 { return F64_QNAN }
+        return sign | F64_EXP
+    }
+    if aa == 0u64 || ab == 0u64 { return sign }
+
+    let ea: i32 = ((aa >> 52u64) & 0x7FFu64).to_i32()
+    let ma: u64 = if ea == 0i32 {
+        let m = aa; let e = 1i32
+        while (m & F64_IMP) == 0u64 { m = m << 1u64; e -= 1i32 }
+        ea = e; m
+    } else { (aa & F64_FRAC) | F64_IMP }
+
+    let eb: i32 = ((ab >> 52u64) & 0x7FFu64).to_i32()
+    let mb: u64 = if eb == 0i32 {
+        let m = ab; let e = 1i32
+        while (m & F64_IMP) == 0u64 { m = m << 1u64; e -= 1i32 }
+        eb = e; m
+    } else { (ab & F64_FRAC) | F64_IMP }
+
+    // Product of two 53-bit numbers is 105 or 106 bits.
+    // Shift ma left by 11 (bit 63 = implicit 1), mb left by 11 (bit 63 = implicit 1) -> hi has bits 127..64.
+    let (lo, hi) = u64_mul_wide(ma << 11u64, mb << 11u64)
+    let e = ea + eb - 1023i32
+    // hi is in [2^62, 2^64). Normalize so implicit bit is at bit 55.
+    if (hi & 0x8000_0000_0000_0000u64) != 0u64 {
+        let st = if (lo != 0u64) || ((hi & 0xFFu64) != 0u64) { 1u64 } else { 0u64 }
+        df_pack_round(sign, e + 1i32, hi >> 8u64, st)
+    } else {
+        let st = if (lo != 0u64) || ((hi & 0x7Fu64) != 0u64) { 1u64 } else { 0u64 }
+        df_pack_round(sign, e, hi >> 7u64, st)
+    }
+}
+
+@export("__divdf3")
+pub fn __divdf3(a: u64, b: u64) -> u64 {
+    if df_is_nan(a) || df_is_nan(b) { return F64_QNAN }
+    let sign = (a ^ b) & F64_SIGN
+    let aa = a & F64_ABS
+    let ab = b & F64_ABS
+    if aa == F64_EXP {
+        if ab == F64_EXP { return F64_QNAN }
+        return sign | F64_EXP
+    }
+    if ab == F64_EXP { return sign }
+    if ab == 0u64 {
+        if aa == 0u64 { return F64_QNAN }
+        return sign | F64_EXP
+    }
+    if aa == 0u64 { return sign }
+
+    let ea: i32 = ((aa >> 52u64) & 0x7FFu64).to_i32()
+    let ma: u64 = if ea == 0i32 {
+        let m = aa; let e = 1i32
+        while (m & F64_IMP) == 0u64 { m = m << 1u64; e -= 1i32 }
+        ea = e; m
+    } else { (aa & F64_FRAC) | F64_IMP }
+
+    let eb: i32 = ((ab >> 52u64) & 0x7FFu64).to_i32()
+    let mb: u64 = if eb == 0i32 {
+        let m = ab; let e = 1i32
+        while (m & F64_IMP) == 0u64 { m = m << 1u64; e -= 1i32 }
+        eb = e; m
+    } else { (ab & F64_FRAC) | F64_IMP }
+
+    let e = ea - eb + 1023i32
+    if ma < mb {
+        ma = ma << 1u64
+        e -= 1i32
+    }
+    // Produce 56 quotient bits (53 significand + 3 GRS bits).
+    let q: u64 = 0u64
+    let rem = ma
+    let i = 0i32
+    while i < 56i32 {
+        q = q << 1u64
+        if rem >= mb {
+            rem -= mb
+            q |= 1u64
+        }
+        rem = rem << 1u64
+        i += 1i32
+    }
+    df_pack_round(sign, e, q, if rem != 0u64 { 1u64 } else { 0u64 })
+}
+
+@export("__floatundidf")
+pub fn __floatundidf(v: u64) -> u64 {
+    if v == 0u64 { return 0u64 }
+    let e: i32 = 1023i32 + 63i32
+    let m = v
+    while (m & 0x8000_0000_0000_0000u64) == 0u64 {
+        m = m << 1u64
+        e -= 1i32
+    }
+    let st = if (m & 0xFFu64) != 0u64 { 1u64 } else { 0u64 }
+    df_pack_round(0u64, e, m >> 8u64, st)
+}
+
+@export("__floatdidf")
+pub fn __floatdidf(v: i64) -> u64 {
+    if v == 0i64 { return 0u64 }
+    if v < 0i64 {
+        let mag = 0u64.wrapping_sub(v.to_u64())
+        __floatundidf(mag) | F64_SIGN
+    } else {
+        __floatundidf(v.to_u64())
+    }
+}
+
+@export("__floatunsidf")
+pub fn __floatunsidf(v: u32) -> u64 { __floatundidf(v.to_u64()) }
+
+@export("__floatsidf")
+pub fn __floatsidf(v: i32) -> u64 { __floatdidf(v.to_i64()) }
+
+@export("__fixunsdfdi")
+pub fn __fixunsdfdi(a: u64) -> u64 {
+    if (a & F64_SIGN) != 0u64 { return 0u64 }
+    let exp = (((a >> 52u64) & 0x7FFu64).to_i32()) - 1023i32
+    if exp < 0i32 { return 0u64 }
+    if exp >= 64i32 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let m = (a & F64_FRAC) | F64_IMP
+    if exp >= 52i32 { m << (exp - 52i32).to_u64() } else { m >> (52i32 - exp).to_u64() }
+}
+
+@export("__fixdfdi")
+pub fn __fixdfdi(a: u64) -> i64 {
+    let sign = (a & F64_SIGN) != 0u64
+    let exp = (((a >> 52u64) & 0x7FFu64).to_i32()) - 1023i32
+    if exp < 0i32 { return 0i64 }
+    if exp >= 63i32 {
+        return if sign { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }
+    }
+    let m = (a & F64_FRAC) | F64_IMP
+    let mag = if exp >= 52i32 { m << (exp - 52i32).to_u64() } else { m >> (52i32 - exp).to_u64() }
+    if sign { 0u64.wrapping_sub(mag).to_i64() } else { mag.to_i64() }
+}
+
+@export("__fixunsdfsi")
+pub fn __fixunsdfsi(a: u64) -> u32 {
+    let v = __fixunsdfdi(a)
+    if v > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { v.to_u32() }
+}
+
+@export("__fixdfsi")
+pub fn __fixdfsi(a: u64) -> i32 {
+    let v = __fixdfdi(a)
+    if v > 2147483647i64 { 2147483647i32 } else if v < -2147483648i64 { -2147483648i32 } else { v.to_i32() }
+}
+
+@export("__extendsfdf2")
+pub fn __extendsfdf2(x: f32) -> u64 {
+    let u = x.to_bits()
+    let sign = ((u & 0x8000_0000u32).to_u64()) << 32u64
+    let exp = (u >> 23u32) & 0xFFu32
+    let frac = u & 0x007F_FFFFu32
+    if exp == 0xFFu32 {
+        if frac == 0u32 { return sign | F64_EXP }
+        return sign | F64_QNAN | (frac.to_u64() << 29u64)
+    }
+    if exp == 0u32 {
+        if frac == 0u32 { return sign }
+        let m = frac
+        let e: i32 = 1023i32 - 126i32
+        while (m & 0x0080_0000u32) == 0u32 { m = m << 1u32; e -= 1i32 }
+        return sign | (e.to_u64() << 52u64) | ((m & 0x007F_FFFFu32).to_u64() << 29u64)
+    }
+    let e64 = (exp.to_u64() + (1023u64 - 127u64))
+    sign | (e64 << 52u64) | (frac.to_u64() << 29u64)
+}
+
+@export("__truncdfsf2")
+pub fn __truncdfsf2(a: u64) -> f32 {
+    let sign = ((a >> 32u64) & 0x8000_0000u64).to_u32()
+    let ax = a & F64_ABS
+    if ax > F64_EXP { return f32.from_bits(0x7FC0_0000u32) }
+    if ax == F64_EXP { return f32.from_bits(sign | 0x7F80_0000u32) }
+    if ax == 0u64 { return f32.from_bits(sign) }
+
+    let exp = (((ax >> 52u64) & 0x7FFu64).to_i32()) - 1023i32 + 127i32
+    let m = (ax & F64_FRAC) | F64_IMP // 53 bits
+    if exp >= 255i32 { return f32.from_bits(sign | 0x7F80_0000u32) }
+    if exp <= 0i32 {
+        let sh = (1i32 - exp + 29i32).to_u64()
+        if sh >= 56u64 { return f32.from_bits(sign) }
+        let half = 1u64 << (sh - 1u64)
+        let rem = m & ((1u64 << sh) - 1u64)
+        let q = (m >> sh).to_u32()
+        if rem > half || (rem == half && (q & 1u32) != 0u32) { q += 1u32 }
+        return f32.from_bits(sign | q)
+    }
+    let q = (m >> 29u64).to_u32()
+    let rem = m & 0x1FFF_FFFFu64
+    let half = 0x1000_0000u64
+    let e = exp.to_u32()
+    if rem > half || (rem == half && (q & 1u32) != 0u32) {
+        q += 1u32
+        if q == 0x0100_0000u32 {
+            q = q >> 1u32
+            e += 1u32
+            if e >= 255u32 { return f32.from_bits(sign | 0x7F80_0000u32) }
+        }
+    }
+    f32.from_bits(sign | (e << 23u32) | (q & 0x007F_FFFFu32))
+}
+
+@export("__floatundisf")
+pub fn __floatundisf(v: u64) -> f32 {
+    if v == 0u64 { return f32.from_bits(0u32) }
+    let e: u32 = 127u32 + 63u32
+    let m = v
+    while (m & 0x8000_0000_0000_0000u64) == 0u64 {
+        m = m << 1u64
+        e -= 1u32
+    }
+    let q = (m >> 40u64).to_u32()
+    let rem = m & 0xFF_FFFF_FFFFu64
+    let half = 0x80_0000_0000u64
+    if rem > half || (rem == half && (q & 1u32) != 0u32) {
+        q += 1u32
+        if q == 0x0100_0000u32 { q = q >> 1u32; e += 1u32 }
+    }
+    f32.from_bits((e << 23u32) | (q & 0x007F_FFFFu32))
+}
+
+@export("__floatdisf")
+pub fn __floatdisf(v: i64) -> f32 {
+    if v == 0i64 { return f32.from_bits(0u32) }
+    if v < 0i64 {
+        let mag = 0u64.wrapping_sub(v.to_u64())
+        f32.from_bits(__floatundisf(mag).to_bits() | 0x8000_0000u32)
+    } else {
+        __floatundisf(v.to_u64())
+    }
+}
+
+@export("__fixunssfdi")
+pub fn __fixunssfdi(x: f32) -> u64 {
+    let u = x.to_bits()
+    if (u & 0x8000_0000u32) != 0u32 { return 0u64 }
+    let exp = ((u >> 23u32) & 0xFFu32).to_i32() - 127i32
+    if exp < 0i32 { return 0u64 }
+    if exp >= 64i32 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let m = ((u & 0x007F_FFFFu32) | 0x0080_0000u32).to_u64()
+    if exp >= 23i32 { m << (exp - 23i32).to_u64() } else { m >> (23i32 - exp).to_u64() }
+}
+
+@export("__fixsfdi")
+pub fn __fixsfdi(x: f32) -> i64 {
+    let u = x.to_bits()
+    let sign = (u & 0x8000_0000u32) != 0u32
+    let exp = ((u >> 23u32) & 0xFFu32).to_i32() - 127i32
+    if exp < 0i32 { return 0i64 }
+    if exp >= 63i32 {
+        return if sign { -9223372036854775807i64 - 1i64 } else { 9223372036854775807i64 }
+    }
+    let m = ((u & 0x007F_FFFFu32) | 0x0080_0000u32).to_u64()
+    let mag = if exp >= 23i32 { m << (exp - 23i32).to_u64() } else { m >> (23i32 - exp).to_u64() }
+    if sign { 0u64.wrapping_sub(mag).to_i64() } else { mag.to_i64() }
+}

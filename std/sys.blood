@@ -87,14 +87,31 @@ pub fn std.sys.sleep_step_us(ns: u64, elapsed: u64) -> i32 {
 /// `now` and `wall`); provide your own layer over the host's time instead ([[std.sys.Clock]]).
 pub layer std.sys.Clock.Live: std.sys.Clock {
     fn now() -> u64 {
-        if std.os.target() is .Wasm { wasi_clock_ns(WASI_CLOCK_MONOTONIC) } else { std.rt.monotonic_ns() }
+        if std.os.target() is .Wasm {
+            if std.os.psp() {
+                provide { std.sys.PspClock } { std.sys.Clock.now() }
+            } else {
+                wasi_clock_ns(WASI_CLOCK_MONOTONIC)
+            }
+        } else {
+            std.rt.monotonic_ns()
+        }
     }
     fn wall() -> std.time.Timestamp {
-        std.time.Timestamp {
-            ns: if std.os.target() is .Wasm { wasi_clock_ns(WASI_CLOCK_REALTIME).to_i64() } else { std.rt.wall_ns() },
+        if std.os.target() is .Wasm {
+            if std.os.psp() {
+                provide { std.sys.PspClock } { std.sys.Clock.wall() }
+            } else {
+                std.time.Timestamp { ns: wasi_clock_ns(WASI_CLOCK_REALTIME).to_i64() }
+            }
+        } else {
+            std.time.Timestamp { ns: std.rt.wall_ns() }
         }
     }
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if std.os.psp() {
+            return 0i64
+        }
         if std.os.target() is .Windows {
             std.sys.win_zone_offset(t)?
         } else {
@@ -110,6 +127,10 @@ pub layer std.sys.Clock.Live: std.sys.Clock {
     }
     fn sleep(d: std.time.Duration) {
         if d.ns <= 0 { return }
+        if std.os.target() is .Wasm && std.os.psp() {
+            provide { std.sys.PspClock } { std.sys.Clock.sleep(d) }
+            return
+        }
         let ns: u64 = d.ns.to_u64()
         let start = std.rt.monotonic_ns()
         let is_wasm = std.os.target() is .Wasm

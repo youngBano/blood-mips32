@@ -55,6 +55,10 @@ pub fn std.os.macos() -> bool { std.os.target() is .MacOs }
 @inline
 pub fn std.os.windows() -> bool { std.os.target() is .Windows }
 
+/// Whether this build targets Sony PSP (`std.os.target_os() == 4u8`).
+@inline
+pub fn std.os.psp() -> bool { std.os.target_os() == 4u8 }
+
 /// Executable, test-binary, and dynamic-library filename affixes plus the null device for one
 /// target OS.
 pub struct std.os.OsNames {

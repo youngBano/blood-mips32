@@ -368,6 +368,9 @@ priv shareable extern service std.sys.StdioSys {
 /// `is_tty` and zero-length calls.
 pub layer std.sys.SystemStdio: std.sys.Stdio {
     fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.os.target() is .Wasm && std.os.psp() {
+            return provide { std.sys.PspStdio } { std.sys.Stdio.read_in(mut into)? }
+        }
         let tok = stdio_enter_blocking();
         defer std.rt.exit_blocking(tok);
         if std.os.target() is .Windows {
@@ -392,22 +395,39 @@ pub layer std.sys.SystemStdio: std.sys.Stdio {
         }
     }
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if std.os.target() is .Wasm && std.os.psp() {
+            provide { std.sys.PspStdio } { std.sys.Stdio.write_out(bytes)? }
+            return
+        }
         let written: u64 = 0
         write_stdio(.Stdout, bytes, mut written)?
     }
     fn write_out_progress(bytes: [u8], mut written: u64) fails { std.sys.IoError } {
+        if std.os.target() is .Wasm && std.os.psp() {
+            provide { std.sys.PspStdio } { std.sys.Stdio.write_out(bytes)? }
+            written = bytes.len()
+            return
+        }
         write_stdio(.Stdout, bytes, mut written)?
     }
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        if std.os.target() is .Wasm && std.os.psp() {
+            provide { std.sys.PspStdio } { std.sys.Stdio.write_err_bytes(bytes)? }
+            return
+        }
         sys_write_err_bytes(bytes)?
     }
     fn eprintln(s: str) {
+        if std.os.target() is .Wasm && std.os.psp() {
+            provide { std.sys.PspStdio } { std.sys.Stdio.eprintln(s) }
+            return
+        }
         let line = s.clone()
         line.push("\n")
         let _ = try write_stdio_no_sigpipe(.Stderr, line)
     }
     fn is_tty(fd: i32) -> bool {
-        if fd < 0 {
+        if fd < 0 || std.os.psp() {
             false
         } else if std.os.target() is .Windows {
             win_is_tty(fd)

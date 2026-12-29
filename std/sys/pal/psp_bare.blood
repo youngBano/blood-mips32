@@ -1,0 +1,684 @@
+/// Pure-Blood bare-metal Sony PSP runtime primitives (zero C runtime, zero `newlib`, zero `.S`).
+///
+/// Implements:
+///   - `module_start` + user-mode VFPU thread bootstrap (`blood_psp_thread_entry`)
+///   - Bump + free-list heap allocator backed by `SysMemUserForUser` (`sceKernelAllocPartitionMemory`)
+///   - Freestanding memory/string primitives (`memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `memchr`)
+///   - Emulated TLS (`__emutls_get_address`) with allocation outside interrupt-suspend
+///   - Software atomics (`__atomic_*_{1,2,4,8}`) guarded by `sceKernelCpuSuspendIntr`/`ResumeIntr`
+namespace std.psp_bare;
+
+@overflow(trap)
+priv fn raw_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+
+@overflow(trap)
+priv fn raw_store_u8(base: u64, off: u64, val: u8) = @intrinsic("rt_store_u8");
+
+@overflow(trap)
+priv fn raw_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+// State slots inside `@__blood_psp_bare_state` (16 x u32, 4 bytes per slot).
+priv const SLOT_HEAP_BID: u64   = 0u64;
+priv const SLOT_HEAP_BASE: u64  = 4u64;
+priv const SLOT_HEAP_CUR: u64   = 8u64;
+priv const SLOT_HEAP_END: u64   = 12u64;
+priv const SLOT_FREE_HEAD: u64  = 16u64;
+priv const SLOT_ERRNO: u64      = 20u64;
+priv const SLOT_STDOUT_FD: u64  = 24u64;
+priv const SLOT_STDERR_FD: u64  = 28u64;
+priv const SLOT_STDIN_FD: u64   = 32u64;
+
+@overflow(trap)
+priv fn read_u16(addr: u32) -> u16 {
+    let b = addr.to_u64()
+    let b0 = raw_load_u8(b, 0u64).to_u16()
+    let b1 = raw_load_u8(b, 1u64).to_u16()
+    b0 | (b1 << 8u16)
+}
+
+@overflow(trap)
+priv fn write_u16(addr: u32, v: u16) {
+    let b = addr.to_u64()
+    raw_store_u8(b, 0u64, (v & 0xFFu16).to_u8())
+    raw_store_u8(b, 1u64, ((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+@overflow(trap)
+priv fn read_u32(addr: u32) -> u32 {
+    let b = addr.to_u64()
+    let b0 = raw_load_u8(b, 0u64).to_u32()
+    let b1 = raw_load_u8(b, 1u64).to_u32()
+    let b2 = raw_load_u8(b, 2u64).to_u32()
+    let b3 = raw_load_u8(b, 3u64).to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+@overflow(trap)
+priv fn write_u32(addr: u32, v: u32) {
+    let b = addr.to_u64()
+    raw_store_u8(b, 0u64, (v & 0xFFu32).to_u8())
+    raw_store_u8(b, 1u64, ((v >> 8u32) & 0xFFu32).to_u8())
+    raw_store_u8(b, 2u64, ((v >> 16u32) & 0xFFu32).to_u8())
+    raw_store_u8(b, 3u64, ((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+@overflow(trap)
+priv fn read_u64(addr: u32) -> u64 {
+    let lo = read_u32(addr).to_u64()
+    let hi = read_u32(addr + 4u32).to_u64()
+    lo | (hi << 32u64)
+}
+
+@overflow(trap)
+priv fn write_u64(addr: u32, v: u64) {
+    write_u32(addr, (v & 0xFFFF_FFFFu64).to_u32())
+    write_u32(addr + 4u32, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn state_base() -> u32 {
+    if !(std.os.target() is .Wasm) { return 0u32 }
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.bare_state_addr() }
+}
+
+priv fn state_get(off: u64) -> u32 {
+    let base = state_base()
+    if base == 0u32 { return 0u32 }
+    read_u32(base + off.to_u32())
+}
+
+priv fn state_set(off: u64, val: u32) {
+    let base = state_base()
+    if base == 0u32 { return }
+    write_u32(base + off.to_u32(), val)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bare-Metal Heap Allocator (`SysMemUserForUser` bump + free-list)
+// ---------------------------------------------------------------------------
+
+priv fn heap_ensure_init() {
+    if !(std.os.target() is .Wasm) { return }
+    if state_get(SLOT_HEAP_BASE) != 0u32 { return }
+    let name: [u8; 11] = [98u8, 108u8, 111u8, 111u8, 100u8, 95u8, 104u8, 101u8, 97u8, 112u8, 0u8] // "blood_heap\0"
+    let name_ptr = raw_slice_ptr(name).to_u32()
+    // Try 16 MiB, then 8 MiB, then 4 MiB in PSP_MEMORY_PARTITION_USER (2), PSP_SMEM_Low (0).
+    let sizes: [u32; 3] = [16777216u32, 8388608u32, 4194304u32]
+    for i in 0u64..3u64 {
+        let sz = sizes[i]
+        let bid: i32 = provide { std.sys.PspKernelSys } {
+            std.sys.PspKernelSys.alloc_partition_mem(2i32, name_ptr, 0i32, sz, 0u32)
+        }
+        if bid >= 0i32 {
+            let head: u32 = provide { std.sys.PspKernelSys } {
+                std.sys.PspKernelSys.get_block_head_addr(bid)
+            }
+            if head != 0u32 {
+                let aligned = (head + 15u32) & 0xFFFF_FFF0u32
+                state_set(SLOT_HEAP_BID, bid.to_u32())
+                state_set(SLOT_HEAP_BASE, aligned)
+                state_set(SLOT_HEAP_CUR, aligned)
+                state_set(SLOT_HEAP_END, head + sz)
+                state_set(SLOT_FREE_HEAD, 0u32)
+                return
+            }
+        }
+    }
+}
+
+pub fn alloc_aligned(size: u32, align_in: u32) -> u32 {
+    if !(std.os.target() is .Wasm) { return 0u32 }
+    heap_ensure_init()
+    let sz: u32 = if size == 0u32 { 16u32 } else { (size + 15u32) & 0xFFFF_FFF0u32 }
+    let align: u32 = if align_in < 16u32 { 16u32 } else { align_in }
+
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+
+    // First-fit free-list lookup when standard 16-byte alignment suffices.
+    if align <= 16u32 {
+        let prev: u32 = 0u32
+        let cur: u32 = state_get(SLOT_FREE_HEAD)
+        while cur != 0u32 {
+            let bsz = read_u32(cur)
+            let nxt = read_u32(cur + 4u32)
+            if bsz >= sz {
+                if prev == 0u32 {
+                    state_set(SLOT_FREE_HEAD, nxt)
+                } else {
+                    write_u32(prev + 4u32, nxt)
+                }
+                write_u32(cur + 4u32, 0u32)
+                provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+                return cur + 8u32
+            }
+            prev = cur
+            cur = nxt
+        }
+    }
+
+    // Bump-allocate with 8-byte header immediately before the aligned payload pointer.
+    let bump = state_get(SLOT_HEAP_CUR)
+    let end = state_get(SLOT_HEAP_END)
+    let mask = align - 1u32
+    let user_ptr = (bump + 8u32 + mask) & (0xFFFF_FFFFu32 ^ mask)
+    let hdr_ptr = user_ptr - 8u32
+    let next_bump = user_ptr + sz
+    if bump == 0u32 || next_bump < user_ptr || next_bump > end {
+        provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+        return 0u32
+    }
+    write_u32(hdr_ptr, sz)
+    write_u32(hdr_ptr + 4u32, 0u32)
+    state_set(SLOT_HEAP_CUR, next_bump)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    user_ptr
+}
+
+pub fn malloc(size: u32) -> u32 {
+    alloc_aligned(size, 16u32)
+}
+
+pub fn free(ptr: u32) {
+    if !(std.os.target() is .Wasm) || ptr == 0u32 { return }
+    let base = state_get(SLOT_HEAP_BASE)
+    let end = state_get(SLOT_HEAP_END)
+    if ptr < base + 8u32 || ptr >= end { return }
+    let hdr = ptr - 8u32
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let head = state_get(SLOT_FREE_HEAD)
+    write_u32(hdr + 4u32, head)
+    state_set(SLOT_FREE_HEAD, hdr)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+}
+
+pub fn realloc(ptr: u32, size: u32) -> u32 {
+    if ptr == 0u32 { return malloc(size) }
+    if size == 0u32 {
+        free(ptr)
+        return 0u32
+    }
+    let old_sz = read_u32(ptr - 8u32)
+    if size <= old_sz { return ptr }
+    let dst = malloc(size)
+    if dst == 0u32 { return 0u32 }
+    let _ = memcpy(dst, ptr, old_sz)
+    free(ptr)
+    dst
+}
+
+pub fn posix_memalign(memptr: u32, align: u32, size: u32) -> i32 {
+    if memptr == 0u32 { return 22i32 }
+    let p = alloc_aligned(size, align)
+    if p == 0u32 { return 12i32 }
+    write_u32(memptr, p)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// 2. Freestanding Memory & C-String Primitives
+// ---------------------------------------------------------------------------
+
+pub fn memset(dst: u32, val: i32, n: u32) -> u32 {
+    let b = (val & 0xFFi32).to_u8()
+    let base = dst.to_u64()
+    let i: u64 = 0u64
+    let cnt = n.to_u64()
+    while i < cnt {
+        raw_store_u8(base, i, b)
+        i = i + 1u64
+    }
+    dst
+}
+
+pub fn memcpy(dst: u32, src: u32, n: u32) -> u32 {
+    let db = dst.to_u64()
+    let sb = src.to_u64()
+    let i: u64 = 0u64
+    let cnt = n.to_u64()
+    while i < cnt {
+        raw_store_u8(db, i, raw_load_u8(sb, i))
+        i = i + 1u64
+    }
+    dst
+}
+
+pub fn memmove(dst: u32, src: u32, n: u32) -> u32 {
+    if dst == src || n == 0u32 { return dst }
+    let db = dst.to_u64()
+    let sb = src.to_u64()
+    let cnt = n.to_u64()
+    if db < sb {
+        let i: u64 = 0u64
+        while i < cnt {
+            raw_store_u8(db, i, raw_load_u8(sb, i))
+            i = i + 1u64
+        }
+    } else {
+        let i: u64 = cnt
+        while i > 0u64 {
+            i = i - 1u64
+            raw_store_u8(db, i, raw_load_u8(sb, i))
+        }
+    }
+    dst
+}
+
+pub fn memcmp(a: u32, b: u32, n: u32) -> i32 {
+    let ab = a.to_u64()
+    let bb = b.to_u64()
+    let i: u64 = 0u64
+    let cnt = n.to_u64()
+    while i < cnt {
+        let ca = raw_load_u8(ab, i).to_i32()
+        let cb = raw_load_u8(bb, i).to_i32()
+        if ca != cb { return ca - cb }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn strlen(s: u32) -> u32 {
+    if s == 0u32 { return 0u32 }
+    let sb = s.to_u64()
+    let i: u64 = 0u64
+    while raw_load_u8(sb, i) != 0u8 {
+        i = i + 1u64
+    }
+    i.to_u32()
+}
+
+pub fn memchr(s: u32, c: i32, n: u32) -> u32 {
+    let target = (c & 0xFFi32).to_u8()
+    let sb = s.to_u64()
+    let i: u64 = 0u64
+    let cnt = n.to_u64()
+    while i < cnt {
+        if raw_load_u8(sb, i) == target {
+            return s + i.to_u32()
+        }
+        i = i + 1u64
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Emulated TLS (`-femulated-tls`)
+// ---------------------------------------------------------------------------
+// struct __emutls_object { u32 size; u32 align; u32 loc_ptr; u32 templ; }
+
+pub fn emutls_get_address(obj: u32) -> u32 {
+    if !(std.os.target() is .Wasm) || obj == 0u32 { return 0u32 }
+    let cur = read_u32(obj + 8u32)
+    if cur != 0u32 { return cur }
+    let sz = read_u32(obj)
+    let align = read_u32(obj + 4u32)
+    let templ = read_u32(obj + 12u32)
+    let mem = alloc_aligned(sz, align)
+    if mem == 0u32 { return 0u32 }
+    if templ != 0u32 {
+        let _ = memcpy(mem, templ, sz)
+    } else {
+        let _ = memset(mem, 0i32, sz)
+    }
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let existing = read_u32(obj + 8u32)
+    let result: u32 = if existing == 0u32 {
+        write_u32(obj + 8u32, mem)
+        mem
+    } else {
+        existing
+    }
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    if existing != 0u32 {
+        free(mem)
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// 4. Software Atomics (`Kernel_Library` interrupt-masking critical sections)
+// ---------------------------------------------------------------------------
+
+pub fn atomic_is_lock_free(size: u32, _ptr: u32) -> bool {
+    size == 1u32 || size == 2u32 || size == 4u32 || size == 8u32
+}
+
+pub fn atomic_load_1(ptr: u32) -> u8 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let v = raw_load_u8(ptr.to_u64(), 0u64)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    v
+}
+pub fn atomic_store_1(ptr: u32, val: u8) {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    raw_store_u8(ptr.to_u64(), 0u64, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+}
+pub fn atomic_exchange_1(ptr: u32, val: u8) -> u8 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = raw_load_u8(ptr.to_u64(), 0u64)
+    raw_store_u8(ptr.to_u64(), 0u64, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+pub fn atomic_cas_1(ptr: u32, expected_ptr: u32, desired: u8) -> bool {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let cur = raw_load_u8(ptr.to_u64(), 0u64)
+    let exp = raw_load_u8(expected_ptr.to_u64(), 0u64)
+    let ok = cur == exp
+    if ok { raw_store_u8(ptr.to_u64(), 0u64, desired) } else { raw_store_u8(expected_ptr.to_u64(), 0u64, cur) }
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    ok
+}
+pub fn atomic_fetch_op_1(ptr: u32, val: u8, op: u8) -> u8 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = raw_load_u8(ptr.to_u64(), 0u64)
+    let nv: u8 = if op == 0u8 { old.wrapping_add(val) }
+        else if op == 1u8 { old.wrapping_sub(val) }
+        else if op == 2u8 { old & val }
+        else if op == 3u8 { old | val }
+        else { old ^ val }
+    raw_store_u8(ptr.to_u64(), 0u64, nv)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+
+pub fn atomic_load_2(ptr: u32) -> u16 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let v = read_u16(ptr)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    v
+}
+pub fn atomic_store_2(ptr: u32, val: u16) {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    write_u16(ptr, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+}
+pub fn atomic_exchange_2(ptr: u32, val: u16) -> u16 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = read_u16(ptr)
+    write_u16(ptr, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+pub fn atomic_cas_2(ptr: u32, expected_ptr: u32, desired: u16) -> bool {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let cur = read_u16(ptr)
+    let exp = read_u16(expected_ptr)
+    let ok = cur == exp
+    if ok { write_u16(ptr, desired) } else { write_u16(expected_ptr, cur) }
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    ok
+}
+pub fn atomic_fetch_op_2(ptr: u32, val: u16, op: u8) -> u16 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = read_u16(ptr)
+    let nv: u16 = if op == 0u8 { old.wrapping_add(val) }
+        else if op == 1u8 { old.wrapping_sub(val) }
+        else if op == 2u8 { old & val }
+        else if op == 3u8 { old | val }
+        else { old ^ val }
+    write_u16(ptr, nv)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+
+pub fn atomic_load_4(ptr: u32) -> u32 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let v = read_u32(ptr)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    v
+}
+pub fn atomic_store_4(ptr: u32, val: u32) {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    write_u32(ptr, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+}
+pub fn atomic_exchange_4(ptr: u32, val: u32) -> u32 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = read_u32(ptr)
+    write_u32(ptr, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+pub fn atomic_cas_4(ptr: u32, expected_ptr: u32, desired: u32) -> bool {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let cur = read_u32(ptr)
+    let exp = read_u32(expected_ptr)
+    let ok = cur == exp
+    if ok { write_u32(ptr, desired) } else { write_u32(expected_ptr, cur) }
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    ok
+}
+pub fn atomic_fetch_op_4(ptr: u32, val: u32, op: u8) -> u32 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = read_u32(ptr)
+    let nv: u32 = if op == 0u8 { old.wrapping_add(val) }
+        else if op == 1u8 { old.wrapping_sub(val) }
+        else if op == 2u8 { old & val }
+        else if op == 3u8 { old | val }
+        else { old ^ val }
+    write_u32(ptr, nv)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+
+pub fn atomic_load_8(ptr: u32) -> u64 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let v = read_u64(ptr)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    v
+}
+pub fn atomic_store_8(ptr: u32, val: u64) {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    write_u64(ptr, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+}
+pub fn atomic_exchange_8(ptr: u32, val: u64) -> u64 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = read_u64(ptr)
+    write_u64(ptr, val)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+pub fn atomic_cas_8(ptr: u32, expected_ptr: u32, desired: u64) -> bool {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let cur = read_u64(ptr)
+    let exp = read_u64(expected_ptr)
+    let ok = cur == exp
+    if ok { write_u64(ptr, desired) } else { write_u64(expected_ptr, cur) }
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    ok
+}
+pub fn atomic_fetch_op_8(ptr: u32, val: u64, op: u8) -> u64 {
+    let intr: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_suspend_intr() }
+    let old = read_u64(ptr)
+    let nv: u64 = if op == 0u8 { old.wrapping_add(val) }
+        else if op == 1u8 { old.wrapping_sub(val) }
+        else if op == 2u8 { old & val }
+        else if op == 3u8 { old | val }
+        else { old ^ val }
+    write_u64(ptr, nv)
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.cpu_resume_intr(intr) }
+    old
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Minimal 64-bit Integer Division Builtins (`__udivdi3`, `__umoddi3`, `__divdi3`, `__moddi3`)
+// ---------------------------------------------------------------------------
+
+pub fn udivmod64(num: u64, den: u64) -> (u64, u64) {
+    if den == 0u64 { return (0u64, 0u64) }
+    let q: u64 = 0u64
+    let r: u64 = 0u64
+    let i: u32 = 64u32
+    while i > 0u32 {
+        i = i - 1u32
+        r = (r << 1u64) | ((num >> i.to_u64()) & 1u64)
+        if r >= den {
+            r = r - den
+            q = q | (1u64 << i.to_u64())
+        }
+    }
+    (q, r)
+}
+
+pub fn udivdi3(a: u64, b: u64) -> u64 { let (q, _r) = udivmod64(a, b); q }
+pub fn umoddi3(a: u64, b: u64) -> u64 { let (_q, r) = udivmod64(a, b); r }
+
+pub fn divdi3(a: i64, b: i64) -> i64 {
+    let neg = (a < 0i64) != (b < 0i64)
+    let ua: u64 = if a < 0i64 { (0i64.wrapping_sub(a)).to_u64() } else { a.to_u64() }
+    let ub: u64 = if b < 0i64 { (0i64.wrapping_sub(b)).to_u64() } else { b.to_u64() }
+    let (q, _r) = udivmod64(ua, ub)
+    if neg { 0i64.wrapping_sub(q.to_i64()) } else { q.to_i64() }
+}
+
+pub fn moddi3(a: i64, b: i64) -> i64 {
+    let neg = a < 0i64
+    let ua: u64 = if a < 0i64 { (0i64.wrapping_sub(a)).to_u64() } else { a.to_u64() }
+    let ub: u64 = if b < 0i64 { (0i64.wrapping_sub(b)).to_u64() } else { b.to_u64() }
+    let (_q, r) = udivmod64(ua, ub)
+    if neg { 0i64.wrapping_sub(r.to_i64()) } else { r.to_i64() }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Minimal POSIX-compat Glue & `module_start` / User Thread Bootstrap
+// ---------------------------------------------------------------------------
+
+pub fn errno_location() -> u32 {
+    let base = state_base()
+    if base == 0u32 { return 0u32 }
+    base + SLOT_ERRNO.to_u32()
+}
+
+pub fn posix_write(fd: i32, buf: u32, len: u32) -> i32 {
+    if !(std.os.target() is .Wasm) || buf == 0u32 || len == 0u32 { return 0i32 }
+    let target_fd: i32 = if fd == 1i32 {
+        let s = state_get(SLOT_STDOUT_FD).to_i32()
+        if s > 0i32 { s } else { provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.stdout_fd() } }
+    } else if fd == 2i32 {
+        let s = state_get(SLOT_STDERR_FD).to_i32()
+        if s > 0i32 { s } else { provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.stderr_fd() } }
+    } else {
+        fd
+    }
+    provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.io_write_raw(target_fd, buf, len) }
+}
+
+pub fn posix_exit(_code: i32) {
+    if !(std.os.target() is .Wasm) { return }
+    provide { std.sys.PspKernelSys } {
+        std.sys.PspKernelSys.exit_game()
+        let _ = std.sys.PspKernelSys.exit_delete_thread(0i32)
+    }
+}
+
+priv fn write_stdout_bytes(msg: [u8]) {
+    if !(std.os.target() is .Wasm) { return }
+    let fd = state_get(SLOT_STDOUT_FD).to_i32()
+    let use_fd = if fd > 0i32 { fd } else { provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.stdout_fd() } }
+    let _ = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.io_write(use_fd, msg) }
+}
+
+priv fn write_exit_footer(rc: i32) {
+    // Emit "\n===PSP_STDOUT_END===\n===PSP_EXIT:<rc>===\n" without sprintf/libc.
+    let prefix: [u8; 34] = [
+        10u8, 61u8, 61u8, 61u8, 80u8, 83u8, 80u8, 95u8, 83u8, 84u8, 68u8, 79u8, 85u8, 84u8,
+        95u8, 69u8, 78u8, 68u8, 61u8, 61u8, 61u8, 10u8,
+        61u8, 61u8, 61u8, 80u8, 83u8, 80u8, 95u8, 69u8, 88u8, 73u8, 84u8, 58u8,
+    ]
+    write_stdout_bytes(prefix)
+    let num_buf: [u8; 16] = [0u8; 16]
+    let pos: u64 = 0u64
+    let v: i64 = rc.to_i64()
+    if v < 0i64 {
+        num_buf[pos] = 45u8 // '-'
+        pos = pos + 1u64
+        v = 0i64 - v
+    }
+    let digits: [u8; 12] = [0u8; 12]
+    let dlen: u64 = 0u64
+    if v == 0i64 {
+        digits[0u64] = 48u8
+        dlen = 1u64
+    } else {
+        while v > 0i64 {
+            digits[dlen] = (48i64 + (v % 10i64)).to_u8()
+            dlen = dlen + 1u64
+            v = v / 10i64
+        }
+    }
+    while dlen > 0u64 {
+        dlen = dlen - 1u64
+        num_buf[pos] = digits[dlen]
+        pos = pos + 1u64
+    }
+    num_buf[pos] = 61u8; pos = pos + 1u64
+    num_buf[pos] = 61u8; pos = pos + 1u64
+    num_buf[pos] = 61u8; pos = pos + 1u64
+    num_buf[pos] = 10u8; pos = pos + 1u64
+    write_stdout_bytes(num_buf[0u64..pos])
+}
+
+/// Entry point called by PSP kernel loader (`SceModuleInfo` / `.lib.ent` NID `0xD632ACDB`).
+/// Spawns a user-mode VFPU thread with a 256 KB stack running `blood_psp_thread_entry`.
+pub fn module_start(args: u32, argp: u32) -> i32 {
+    if !(std.os.target() is .Wasm) { return 0i32 }
+    let tname: [u8; 11] = [98u8, 108u8, 111u8, 111u8, 100u8, 95u8, 109u8, 97u8, 105u8, 110u8, 0u8] // "blood_main\0"
+    let tname_ptr = raw_slice_ptr(tname).to_u32()
+    let entry_addr: u32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.thread_entry_addr() }
+    // init_prio = 0x20, stack_size = 0x40000 (256 KB), attr = 0x80004000 (THREAD_ATTR_USER | THREAD_ATTR_VFPU).
+    let thid: i32 = provide { std.sys.PspKernelSys } {
+        std.sys.PspKernelSys.create_thread(tname_ptr, entry_addr, 0x20i32, 0x40000i32, 0x80004000u32, 0u32)
+    }
+    if thid >= 0i32 {
+        let _ = provide { std.sys.PspKernelSys } {
+            std.sys.PspKernelSys.start_thread(thid, args, argp)
+        }
+    }
+    0i32
+}
+
+/// Main user-mode thread body spawned by `module_start`.
+pub fn thread_entry(_args: u32, _argp: u32) -> i32 {
+    if !(std.os.target() is .Wasm) { return 0i32 }
+    heap_ensure_init()
+    let out_fd: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.stdout_fd() }
+    let err_fd: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.stderr_fd() }
+    let in_fd: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.stdin_fd() }
+    state_set(SLOT_STDOUT_FD, out_fd.to_u32())
+    state_set(SLOT_STDERR_FD, err_fd.to_u32())
+    state_set(SLOT_STDIN_FD, in_fd.to_u32())
+
+    // Headless start marker for automated PPSSPP parity capture.
+    let begin: [u8; 23] = [
+        61u8, 61u8, 61u8, 80u8, 83u8, 80u8, 95u8, 83u8, 84u8, 68u8, 79u8, 85u8, 84u8,
+        95u8, 66u8, 69u8, 71u8, 73u8, 78u8, 61u8, 61u8, 61u8, 10u8,
+    ]
+    write_stdout_bytes(begin)
+
+    // Stack-allocated non-NULL argv = ["blood_app", NULL] and envp = ["NO_COLOR=1", "TERM=dumb", NULL].
+    let prog: [u8; 10] = [98u8, 108u8, 111u8, 111u8, 100u8, 95u8, 97u8, 112u8, 112u8, 0u8]
+    let env0: [u8; 11] = [78u8, 79u8, 95u8, 67u8, 79u8, 76u8, 79u8, 82u8, 61u8, 49u8, 0u8] // "NO_COLOR=1\0"
+    let env1: [u8; 10] = [84u8, 69u8, 82u8, 77u8, 61u8, 100u8, 117u8, 109u8, 98u8, 0u8]    // "TERM=dumb\0"
+    let argv_buf: [u8; 8] = [0u8; 8]
+    let envp_buf: [u8; 12] = [0u8; 12]
+    let argv_ptr = raw_slice_ptr(argv_buf).to_u32()
+    let envp_ptr = raw_slice_ptr(envp_buf).to_u32()
+    write_u32(argv_ptr, raw_slice_ptr(prog).to_u32())
+    write_u32(argv_ptr + 4u32, 0u32)
+    write_u32(envp_ptr, raw_slice_ptr(env0).to_u32())
+    write_u32(envp_ptr + 4u32, raw_slice_ptr(env1).to_u32())
+    write_u32(envp_ptr + 8u32, 0u32)
+
+    let rc: i32 = provide { std.sys.PspKernelSys } {
+        std.sys.PspKernelSys.blood_entry(1i32, argv_ptr, envp_ptr)
+    }
+
+    write_exit_footer(rc)
+    provide { std.sys.PspKernelSys } {
+        std.sys.PspKernelSys.exit_game()
+        let _ = std.sys.PspKernelSys.exit_delete_thread(0i32)
+    }
+    rc
+}

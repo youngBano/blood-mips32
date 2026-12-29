@@ -1,0 +1,5 @@
+Package {
+    name: "psp_bare_rt"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["module_start", "blood_psp_thread_entry", "psp_bare_*", "__emutls_*", "__atomic_*", "pthread_*", "__udivdi3", "__umoddi3", "__divdi3", "__moddi3", "__ashldi3", "__ashrdi3", "__lshrdi3", "__unorddf2", "__eqdf2", "__nedf2", "__ltdf2", "__ledf2", "__gtdf2", "__gedf2", "__adddf3", "__subdf3", "__muldf3", "__divdf3", "__floatundidf", "__floatdidf", "__floatunsidf", "__floatsidf", "__fixunsdfdi", "__fixdfdi", "__fixunsdfsi", "__fixdfsi", "__extendsfdf2", "__truncdfsf2", "__floatundisf", "__floatdisf", "__fixunssfdi", "__fixsfdi", "floorf", "ceilf", "truncf", "fmodf", "floor", "ceil", "trunc", "fmod", "sqrt"] }
+}

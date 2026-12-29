@@ -1,0 +1,206 @@
+/// Pure-Blood C-ABI exports for bare-metal Sony PSP PRX binaries (zero C, zero `newlib`, zero `.S`).
+///
+/// Compile with `--target psp --emit ir` (staticlib) -> `clang` -> `.o` and link alongside any
+/// Blood PSP application with `ld.lld -m elf32ltsmip -q -T psp_prx.ld --entry=module_start`.
+namespace psp_bare_rt;
+
+// --- PRX Entry & User Thread ---
+
+@export("module_start")
+pub fn module_start(args: u32, argp: u32) -> i32 {
+    std.psp_bare.module_start(args, argp)
+}
+
+@export("blood_psp_thread_entry")
+pub fn blood_psp_thread_entry(args: u32, argp: u32) -> i32 {
+    std.psp_bare.thread_entry(args, argp)
+}
+
+// --- Bare-Metal Heap Allocator (`SysMemUserForUser`) ---
+
+@export("psp_bare_malloc")
+pub fn malloc(size: u32) -> u32 {
+    std.psp_bare.malloc(size)
+}
+
+@export("psp_bare_calloc")
+pub fn calloc(nmemb: u32, size: u32) -> u32 {
+    let total = nmemb.wrapping_mul(size)
+    let p = std.psp_bare.malloc(total)
+    if p != 0u32 {
+        let _ = std.psp_bare.memset(p, 0i32, total)
+    }
+    p
+}
+
+@export("psp_bare_free")
+pub fn free(ptr: u32) {
+    std.psp_bare.free(ptr)
+}
+
+@export("psp_bare_realloc")
+pub fn realloc(ptr: u32, size: u32) -> u32 {
+    std.psp_bare.realloc(ptr, size)
+}
+
+@export("psp_bare_posix_memalign")
+pub fn posix_memalign(memptr: u32, align: u32, size: u32) -> i32 {
+    std.psp_bare.posix_memalign(memptr, align, size)
+}
+
+// --- Freestanding Memory & C-String Primitives ---
+
+@export("psp_bare_memset")
+pub fn memset(dst: u32, val: i32, n: u32) -> u32 {
+    std.psp_bare.memset(dst, val, n)
+}
+
+@export("psp_bare_memcpy")
+pub fn memcpy(dst: u32, src: u32, n: u32) -> u32 {
+    std.psp_bare.memcpy(dst, src, n)
+}
+
+@export("psp_bare_memmove")
+pub fn memmove(dst: u32, src: u32, n: u32) -> u32 {
+    std.psp_bare.memmove(dst, src, n)
+}
+
+@export("psp_bare_memcmp")
+pub fn memcmp(a: u32, b: u32, n: u32) -> i32 {
+    std.psp_bare.memcmp(a, b, n)
+}
+
+@export("psp_bare_strlen")
+pub fn strlen(s: u32) -> u32 {
+    std.psp_bare.strlen(s)
+}
+
+@export("psp_bare_memchr")
+pub fn memchr(s: u32, c: i32, n: u32) -> u32 {
+    std.psp_bare.memchr(s, c, n)
+}
+
+// (`__emutls_get_address` is emitted directly in `entry.ll` by `compiler/llvm/psp_prx.blood`
+//  to avoid TLS recursion inside `@export` wrappers.)
+
+// --- Minimal POSIX-Compat Glue for `std.rt` ---
+
+@export("psp_bare_write")
+pub fn write(fd: i32, buf: u32, len: u32) -> i32 {
+    std.psp_bare.posix_write(fd, buf, len)
+}
+
+@export("psp_bare__exit")
+pub fn _exit(code: i32) {
+    std.psp_bare.posix_exit(code)
+}
+
+@export("psp_bare_errno_location")
+pub fn __errno_location() -> u32 {
+    std.psp_bare.errno_location()
+}
+
+@export("psp_bare_getenv")
+pub fn getenv(_key: u32) -> u32 { 0u32 }
+
+@export("psp_bare_fflush")
+pub fn fflush(_stream: u32) -> i32 { 0i32 }
+
+@export("psp_bare_dup2")
+pub fn dup2(_oldfd: i32, newfd: i32) -> i32 { newfd }
+
+@export("pthread_key_create")
+pub fn pthread_key_create(_key: u32, _dtor: u32) -> i32 { 0i32 }
+
+@export("pthread_setspecific")
+pub fn pthread_setspecific(_key: u32, _val: u32) -> i32 { 0i32 }
+
+@export("psp_bare_printf")
+pub fn printf(_fmt: u32) -> i32 { 0i32 }
+
+@export("psp_bare_dprintf")
+pub fn dprintf(_fd: i32, _fmt: u32) -> i32 { 0i32 }
+
+@export("psp_bare_snprintf")
+pub fn snprintf(_buf: u32, _size: u32, _fmt: u32) -> i32 { 0i32 }
+
+@export("psp_bare_putchar")
+pub fn putchar(c: i32) -> i32 {
+    let b: [u8; 1] = [(c & 0xFFi32).to_u8()]
+    provide { std.sys.PspKernelSys } {
+        let fd = std.sys.PspKernelSys.stdout_fd()
+        let _ = std.sys.PspKernelSys.io_write(fd, b)
+    }
+    c
+}
+
+// --- Software Atomics (`Kernel_Library`) ---
+
+@export("__atomic_is_lock_free")
+pub fn __atomic_is_lock_free(size: u32, ptr: u32) -> bool {
+    std.psp_bare.atomic_is_lock_free(size, ptr)
+}
+
+@export("__atomic_load_1") pub fn __atomic_load_1(p: u32, _o: i32) -> u8 { std.psp_bare.atomic_load_1(p) }
+@export("__atomic_store_1") pub fn __atomic_store_1(p: u32, v: u8, _o: i32) { std.psp_bare.atomic_store_1(p, v) }
+@export("__atomic_exchange_1") pub fn __atomic_exchange_1(p: u32, v: u8, _o: i32) -> u8 { std.psp_bare.atomic_exchange_1(p, v) }
+@export("__atomic_compare_exchange_1") pub fn __atomic_compare_exchange_1(p: u32, e: u32, d: u8, _w: bool, _s: i32, _f: i32) -> bool { std.psp_bare.atomic_cas_1(p, e, d) }
+@export("__atomic_fetch_add_1") pub fn __atomic_fetch_add_1(p: u32, v: u8, _o: i32) -> u8 { std.psp_bare.atomic_fetch_op_1(p, v, 0u8) }
+@export("__atomic_fetch_sub_1") pub fn __atomic_fetch_sub_1(p: u32, v: u8, _o: i32) -> u8 { std.psp_bare.atomic_fetch_op_1(p, v, 1u8) }
+@export("__atomic_fetch_and_1") pub fn __atomic_fetch_and_1(p: u32, v: u8, _o: i32) -> u8 { std.psp_bare.atomic_fetch_op_1(p, v, 2u8) }
+@export("__atomic_fetch_or_1")  pub fn __atomic_fetch_or_1(p: u32, v: u8, _o: i32) -> u8 { std.psp_bare.atomic_fetch_op_1(p, v, 3u8) }
+@export("__atomic_fetch_xor_1") pub fn __atomic_fetch_xor_1(p: u32, v: u8, _o: i32) -> u8 { std.psp_bare.atomic_fetch_op_1(p, v, 4u8) }
+
+@export("__atomic_load_2") pub fn __atomic_load_2(p: u32, _o: i32) -> u16 { std.psp_bare.atomic_load_2(p) }
+@export("__atomic_store_2") pub fn __atomic_store_2(p: u32, v: u16, _o: i32) { std.psp_bare.atomic_store_2(p, v) }
+@export("__atomic_exchange_2") pub fn __atomic_exchange_2(p: u32, v: u16, _o: i32) -> u16 { std.psp_bare.atomic_exchange_2(p, v) }
+@export("__atomic_compare_exchange_2") pub fn __atomic_compare_exchange_2(p: u32, e: u32, d: u16, _w: bool, _s: i32, _f: i32) -> bool { std.psp_bare.atomic_cas_2(p, e, d) }
+@export("__atomic_fetch_add_2") pub fn __atomic_fetch_add_2(p: u32, v: u16, _o: i32) -> u16 { std.psp_bare.atomic_fetch_op_2(p, v, 0u8) }
+@export("__atomic_fetch_sub_2") pub fn __atomic_fetch_sub_2(p: u32, v: u16, _o: i32) -> u16 { std.psp_bare.atomic_fetch_op_2(p, v, 1u8) }
+@export("__atomic_fetch_and_2") pub fn __atomic_fetch_and_2(p: u32, v: u16, _o: i32) -> u16 { std.psp_bare.atomic_fetch_op_2(p, v, 2u8) }
+@export("__atomic_fetch_or_2")  pub fn __atomic_fetch_or_2(p: u32, v: u16, _o: i32) -> u16 { std.psp_bare.atomic_fetch_op_2(p, v, 3u8) }
+@export("__atomic_fetch_xor_2") pub fn __atomic_fetch_xor_2(p: u32, v: u16, _o: i32) -> u16 { std.psp_bare.atomic_fetch_op_2(p, v, 4u8) }
+
+@export("__atomic_load_4") pub fn __atomic_load_4(p: u32, _o: i32) -> u32 { std.psp_bare.atomic_load_4(p) }
+@export("__atomic_store_4") pub fn __atomic_store_4(p: u32, v: u32, _o: i32) { std.psp_bare.atomic_store_4(p, v) }
+@export("__atomic_exchange_4") pub fn __atomic_exchange_4(p: u32, v: u32, _o: i32) -> u32 { std.psp_bare.atomic_exchange_4(p, v) }
+@export("__atomic_compare_exchange_4") pub fn __atomic_compare_exchange_4(p: u32, e: u32, d: u32, _w: bool, _s: i32, _f: i32) -> bool { std.psp_bare.atomic_cas_4(p, e, d) }
+@export("__atomic_fetch_add_4") pub fn __atomic_fetch_add_4(p: u32, v: u32, _o: i32) -> u32 { std.psp_bare.atomic_fetch_op_4(p, v, 0u8) }
+@export("__atomic_fetch_sub_4") pub fn __atomic_fetch_sub_4(p: u32, v: u32, _o: i32) -> u32 { std.psp_bare.atomic_fetch_op_4(p, v, 1u8) }
+@export("__atomic_fetch_and_4") pub fn __atomic_fetch_and_4(p: u32, v: u32, _o: i32) -> u32 { std.psp_bare.atomic_fetch_op_4(p, v, 2u8) }
+@export("__atomic_fetch_or_4")  pub fn __atomic_fetch_or_4(p: u32, v: u32, _o: i32) -> u32 { std.psp_bare.atomic_fetch_op_4(p, v, 3u8) }
+@export("__atomic_fetch_xor_4") pub fn __atomic_fetch_xor_4(p: u32, v: u32, _o: i32) -> u32 { std.psp_bare.atomic_fetch_op_4(p, v, 4u8) }
+
+@export("__atomic_load_8") pub fn __atomic_load_8(p: u32, _o: i32) -> u64 { std.psp_bare.atomic_load_8(p) }
+@export("__atomic_store_8") pub fn __atomic_store_8(p: u32, v: u64, _o: i32) { std.psp_bare.atomic_store_8(p, v) }
+@export("__atomic_exchange_8") pub fn __atomic_exchange_8(p: u32, v: u64, _o: i32) -> u64 { std.psp_bare.atomic_exchange_8(p, v) }
+@export("__atomic_compare_exchange_8") pub fn __atomic_compare_exchange_8(p: u32, e: u32, d: u64, _w: bool, _s: i32, _f: i32) -> bool { std.psp_bare.atomic_cas_8(p, e, d) }
+@export("__atomic_fetch_add_8") pub fn __atomic_fetch_add_8(p: u32, v: u64, _o: i32) -> u64 { std.psp_bare.atomic_fetch_op_8(p, v, 0u8) }
+@export("__atomic_fetch_sub_8") pub fn __atomic_fetch_sub_8(p: u32, v: u64, _o: i32) -> u64 { std.psp_bare.atomic_fetch_op_8(p, v, 1u8) }
+@export("__atomic_fetch_and_8") pub fn __atomic_fetch_and_8(p: u32, v: u64, _o: i32) -> u64 { std.psp_bare.atomic_fetch_op_8(p, v, 2u8) }
+@export("__atomic_fetch_or_8")  pub fn __atomic_fetch_or_8(p: u32, v: u64, _o: i32) -> u64 { std.psp_bare.atomic_fetch_op_8(p, v, 3u8) }
+@export("__atomic_fetch_xor_8") pub fn __atomic_fetch_xor_8(p: u32, v: u64, _o: i32) -> u64 { std.psp_bare.atomic_fetch_op_8(p, v, 4u8) }
+
+// --- Pure-Blood 64-bit Division Builtins (no libgcc.a) ---
+@export("__udivdi3") pub fn __udivdi3(a: u64, b: u64) -> u64 { std.psp_bare.udivdi3(a, b) }
+@export("__umoddi3") pub fn __umoddi3(a: u64, b: u64) -> u64 { std.psp_bare.umoddi3(a, b) }
+@export("__divdi3")  pub fn __divdi3(a: i64, b: i64) -> i64 { std.psp_bare.divdi3(a, b) }
+@export("__moddi3")  pub fn __moddi3(a: i64, b: i64) -> i64 { std.psp_bare.moddi3(a, b) }
+
+// --- Pure-Blood IEEE-754 Soft-Float f64 Compare Builtins ---
+priv fn f64_is_nan(bits: u64) -> bool {
+    ((bits & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64) && ((bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64)
+}
+
+@export("__unorddf2")
+pub fn __unorddf2(a: u64, b: u64) -> i32 {
+    if f64_is_nan(a) || f64_is_nan(b) { 1i32 } else { 0i32 }
+}
+
+@export("__eqdf2")
+pub fn __eqdf2(a: u64, b: u64) -> i32 {
+    if f64_is_nan(a) || f64_is_nan(b) { return 1i32 }
+    if a == b { return 0i32 }
+    if ((a | b) & 0x7FFF_FFFF_FFFF_FFFFu64) == 0u64 { return 0i32 }
+    1i32
+}

@@ -1,0 +1,131 @@
+/// Bare-metal Sony PSP (MIPS32 Allegrex) platform abstraction layer for `std.sys`.
+///
+/// Calls Sony PSP kernel NID stubs directly (`StdioForUser`, `IoFileMgrForUser`,
+/// `ThreadManForUser`, `LoadExecForUser`, `SysMemUserForUser`, `Kernel_Library`) declared via
+/// `@import_stub("LibName", 0xNID)` — zero C runtime (`newlib`) and zero PSPSDK `.a` archives.
+namespace std;
+
+/// Direct Sony PSP kernel syscall stubs (emitted into `.sceStub.text.*` from `@import_stub`).
+/// Guarded by `std.os.target() is .Wasm` so desktop hosts prune all PSP calls cleanly.
+pub shareable extern service std.sys.PspKernelSys {
+    @import_stub("ThreadManForUser", 0x446D8DE6)
+    fn create_thread(name_ptr: u32, entry_addr: u32, init_prio: i32, stack_size: i32, attr: u32, opt_ptr: u32) -> i32 = "sceKernelCreateThread";
+    @import_stub("ThreadManForUser", 0xF475845D)
+    fn start_thread(thid: i32, arglen: u32, argp: u32) -> i32 = "sceKernelStartThread";
+    @import_stub("ThreadManForUser", 0x809CE29B)
+    fn exit_delete_thread(status: i32) -> i32 = "sceKernelExitDeleteThread";
+    @import_stub("ThreadManForUser", 0x82BC5777)
+    fn clock_us() -> u64 = "sceKernelGetSystemTimeWide";
+    @import_stub("LoadExecForUser", 0x05572A5F)
+    fn exit_game() = "sceKernelExitGame";
+    @import_stub("StdioForUser", 0x172D316E)
+    fn stdin_fd() -> i32 = "sceKernelStdin";
+    @import_stub("StdioForUser", 0xA6BAB2E9)
+    fn stdout_fd() -> i32 = "sceKernelStdout";
+    @import_stub("StdioForUser", 0xF78BA90A)
+    fn stderr_fd() -> i32 = "sceKernelStderr";
+    @import_stub("IoFileMgrForUser", 0x109F50BC)
+    fn io_open(path_ptr: u32, flags: i32, mode: i32) -> i32 = "sceIoOpen";
+    @import_stub("IoFileMgrForUser", 0x6A638D83)
+    fn io_read_raw(fd: i32, buf_ptr: u32, len: u32) -> i32 = "sceIoRead";
+    @import_stub("IoFileMgrForUser", 0x42EC03AC)
+    fn io_write_raw(fd: i32, buf_ptr: u32, len: u32) -> i32 = "sceIoWrite";
+    @import_stub("IoFileMgrForUser", 0x6A638D83)
+    fn io_read(fd: i32, mut buf: [u8]) -> i32 = "sceIoRead";
+    @import_stub("IoFileMgrForUser", 0x42EC03AC)
+    fn io_write(fd: i32, buf: [u8]) -> i32 = "sceIoWrite";
+    @import_stub("IoFileMgrForUser", 0x810C4BC3)
+    fn io_close(fd: i32) -> i32 = "sceIoClose";
+    @import_stub("SysMemUserForUser", 0x237DBD4F)
+    fn alloc_partition_mem(partition_id: i32, name_ptr: u32, alloc_type: i32, size: u32, addr: u32) -> i32 = "sceKernelAllocPartitionMemory";
+    @import_stub("SysMemUserForUser", 0x9D9A5BA1)
+    fn get_block_head_addr(block_id: i32) -> u32 = "sceKernelGetBlockHeadAddr";
+    @import_stub("SysMemUserForUser", 0xB6D61D02)
+    fn free_partition_mem(block_id: i32) -> i32 = "sceKernelFreePartitionMemory";
+    @import_stub("Kernel_Library", 0x092968F4)
+    fn cpu_suspend_intr() -> i32 = "sceKernelCpuSuspendIntr";
+    @import_stub("Kernel_Library", 0x5F10D406)
+    fn cpu_resume_intr(flags: i32) = "sceKernelCpuResumeIntr";
+    fn thread_entry_addr() -> u32 = "__blood_psp_thread_entry_addr";
+    fn bare_state_addr() -> u32 = "__blood_psp_bare_state_addr";
+    fn blood_entry(argc: i32, argv: u32, envp: u32) -> i32 = "blood_psp_entry";
+}
+
+/// Write every byte of `bytes` directly to PSP kernel descriptor `fd` via `sceIoWrite`.
+priv fn psp_write_all(is_err: bool, bytes: [u8], label: str) fails { std.sys.IoError } {
+    if !(std.os.target() is .Wasm) { return }
+    let fd: i32 = provide { std.sys.PspKernelSys } {
+        if is_err { std.sys.PspKernelSys.stderr_fd() } else { std.sys.PspKernelSys.stdout_fd() }
+    }
+    let off: u64 = 0u64
+    let n: u64 = bytes.len()
+    while off < n {
+        let wrote: i32 = provide { std.sys.PspKernelSys } {
+            std.sys.PspKernelSys.io_write(fd, bytes[off..n])
+        }
+        if wrote <= 0i32 {
+            fail std.sys.io(std.sys.IoKind.Other { code: 0i32 }, label)
+        }
+        off = off + wrote.to_u64()
+    }
+}
+
+/// Bare-metal `std.sys.Stdio` backed directly by `sceKernelStdout`/`sceKernelStderr`/`sceIoWrite`.
+pub layer std.sys.PspStdio: std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if !(std.os.target() is .Wasm) { return 0u64 }
+        let chunk: [u8; 256] = [0u8; 256]
+        let fd: i32 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.stdin_fd() }
+        let got: i32 = provide { std.sys.PspKernelSys } {
+            std.sys.PspKernelSys.io_read(fd, mut chunk)
+        }
+        if got < 0i32 {
+            fail std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "<stdin>")
+        }
+        let n: u64 = got.to_u64()
+        if n > 0u64 {
+            into.push_bytes(chunk[0u64..n])
+        }
+        n
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        psp_write_all(false, bytes, "<stdout>")?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        psp_write_all(true, bytes, "<stderr>")?
+    }
+    fn eprintln(s: str) {
+        let line: str = s.clone()
+        line.push("\n")
+        let _ = try psp_write_all(true, std.bytes.of_str(line), "<stderr>")
+    }
+    fn is_tty(_fd: i32) -> bool {
+        false
+    }
+}
+
+/// Bare-metal `std.sys.Clock` backed directly by `sceKernelGetSystemTimeWide()`.
+pub layer std.sys.PspClock: std.sys.Clock {
+    fn now() -> u64 {
+        if !(std.os.target() is .Wasm) { return 0u64 }
+        let us: u64 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.clock_us() }
+        us * 1000u64
+    }
+    fn wall() -> std.time.Timestamp {
+        if !(std.os.target() is .Wasm) { return std.time.Timestamp { ns: 0i64 } }
+        let us: u64 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.clock_us() }
+        std.time.Timestamp { ns: (us * 1000u64).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+    fn sleep(d: std.time.Duration) {
+        if !(std.os.target() is .Wasm) || d.ns <= 0i64 { return }
+        let start: u64 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.clock_us() }
+        let wait_us: u64 = (d.ns.to_u64() + 999u64) / 1000u64
+        while true {
+            let cur: u64 = provide { std.sys.PspKernelSys } { std.sys.PspKernelSys.clock_us() }
+            if cur >= start && (cur - start) >= wait_us { break }
+        }
+    }
+}
