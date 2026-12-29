@@ -793,7 +793,8 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     // tests (`LoadPurpose.Ordinary`, including on a `.Compiler` root), route
     // the build onto the private `k2-cache/build` cursor instead of repeating
     // `LayoutChanged`.
-    let product_ok = cmd is .Build { kind, emit_ir: false, state_type: .None, .. } &&
+    let native_obj_only = cmd is .Build { emit_obj: true, backend, .. } && backend == "native"
+    let product_ok = !native_obj_only && cmd is .Build { kind, emit_ir: false, state_type: .None, .. } &&
         build_product_kind_ok(kind)
     let build = cmd is .Build { emit_ir: false, .. } && request.mode is .Incremental && !image
     let cache_root = k2_cache_dir(db)

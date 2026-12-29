@@ -1,0 +1,500 @@
+/// Bare-metal Sony PSP PRX ELF32 metadata and kernel NID stub emitter (shared by LLVM IR and
+/// non-LLVM native MIPS32/Allegrex object emission).
+///
+/// Emits all 6 ELF32 sections expected by the PSP kernel loader (`sceKernelLoadModule`), driven
+/// strictly by declarative `@import_stub("LibName", 0xNID)` metadata collected from `std` and
+/// workspace packages (zero hardcoded Sony library or function names):
+///   - `.rodata.sceModuleInfo` (`module_info`, 52 bytes)
+///   - `.lib.ent` (16-byte syslib export table)
+///   - `.lib.stub` (20-byte `SceLibraryStubTable` per imported library)
+///   - `.rodata.sceResident` (export entry table + NUL-terminated library names)
+///   - `.rodata.sceNid.<Lib>` (contiguous `u32` NID arrays)
+///   - `.sceStub.text.<Lib>` (contiguous 8-byte `jr $ra; nop` `STT_FUNC` trampolines)
+namespace compiler;
+
+/// One declarative NID import collected from `@import_stub("LibName", 0xNID) fn ... = "sym"`.
+@derive(Eq)
+pub struct PspImportStub {
+    pub lib: str,
+    pub nid: u32,
+    pub symbol: str,
+    /// Number of 32-bit O32 argument words (> 4 needs an O32-stack -> EABI32 `$t0..$t3` bridge).
+    pub argc: u8,
+}
+
+priv struct PspLibImport {
+    lib: str,
+    funcs: Vec<PspImportStub>,
+}
+
+/// Native ELF32 PRX sections/symbols/relocations returned by [[psp_build_native_prx_sections]].
+pub struct PspNativePrxTables {
+    pub sections: Vec<Elf32ExtraSection>,
+    pub symbols: Vec<Elf32ExtraSym>,
+    pub relocs: Vec<Elf32ExtraReloc>,
+}
+
+priv fn psp_stub_less(a: PspImportStub, b: PspImportStub) -> bool {
+    if a.lib != b.lib { return a.lib < b.lib }
+    if a.nid != b.nid { return a.nid < b.nid }
+    a.symbol < b.symbol
+}
+
+/// Validate conflict-free `(lib, nid)` per symbol, deduplicate identical `(lib, nid, symbol)`
+/// rows (keeping max `argc`), sort deterministically by `(lib, nid, symbol)`, and group by `lib`.
+pub fn psp_group_import_stubs(imports: Vec<PspImportStub>) -> Vec<PspLibImport> fails { BodyGap } {
+    let by_sym: Map<str, PspImportStub> = Map.new()
+    for i in 0u64..imports.len() {
+        let cur = imports[i]
+        if by_sym.lookup(cur.symbol) is Option.Some(prev) {
+            if prev.lib != cur.lib || prev.nid != cur.nid {
+                fail BodyGap {
+                    reason: "conflicting @import_stub for `${cur.symbol}`: (${prev.lib}, ${prev.nid.to_u64()}) vs (${cur.lib}, ${cur.nid.to_u64()})",
+                }
+            }
+            if cur.argc > prev.argc {
+                by_sym.insert(cur.symbol.clone(), PspImportStub {
+                    lib: prev.lib.clone(),
+                    nid: prev.nid,
+                    symbol: prev.symbol.clone(),
+                    argc: cur.argc,
+                })
+            }
+        } else {
+            by_sym.insert(cur.symbol.clone(), PspImportStub {
+                lib: cur.lib.clone(),
+                nid: cur.nid,
+                symbol: cur.symbol.clone(),
+                argc: cur.argc,
+            })
+        }
+    }
+
+    let flat: Vec<PspImportStub> = []
+    for k in by_sym.keys_view() {
+        if by_sym.lookup(k) is Option.Some(row) {
+            flat.push(row.clone())
+        }
+    }
+
+    // Insertion sort by `(lib, nid, symbol)` for deterministic `.lib.stub` / `.rodata.sceNid` order.
+    let n = flat.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = flat[i].clone()
+        let j = i
+        while j > 0u64 && psp_stub_less(key, flat[j - 1u64]) {
+            flat[j] = flat[j - 1u64].clone()
+            j = j - 1u64
+        }
+        flat[j] = key
+        i = i + 1u64
+    }
+
+    let libs: Vec<PspLibImport> = []
+    for idx in 0u64..flat.len() {
+        let row = flat[idx].clone()
+        if libs.len() > 0u64 && libs[libs.len() - 1u64].lib == row.lib {
+            let last = libs.len() - 1u64
+            libs[last].funcs.push(row)
+        } else {
+            let lib_name = row.lib.clone()
+            libs.push(PspLibImport { lib: lib_name, funcs: [row] })
+        }
+    }
+    libs
+}
+
+/// Build the 6 Sony PSP PRX ELF32 sections directly as generic `Elf32ExtraSection` /
+/// `Elf32ExtraSym` / `Elf32ExtraReloc` records for the non-LLVM native MIPS32 backend (zero `clang.exe`).
+pub fn psp_build_native_prx_sections(mod_name: str, mod_attr: u16, imports: Vec<PspImportStub>) -> PspNativePrxTables fails { BodyGap } {
+    let libs = psp_group_import_stubs(imports)?
+    let sections: Vec<Elf32ExtraSection> = []
+    let symbols: Vec<Elf32ExtraSym> = []
+    let relocs: Vec<Elf32ExtraReloc> = []
+
+    // 1. `.rodata.sceModuleInfo` (exact size: 52 bytes).
+    let mod_bytes: Vec<u8> = Vec.with_capacity<u8>(52u64)
+    mod_bytes.push_u16_le(mod_attr)
+    mod_bytes.push(0u8); mod_bytes.push(1u8) // version [0, 1]
+    let nlen = if mod_name.len() > 27u64 { 27u64 } else { mod_name.len() }
+    for i in 0u64..nlen { mod_bytes.push(mod_name.byte(i)) }
+    for _ in nlen..28u64 { mod_bytes.push(0u8) } // NUL-pad to 27 + terminal 0
+    for _ in 0u64..20u64 { mod_bytes.push(0u8) } // 5 u32 relocatable pointers
+    sections.push(Elf32ExtraSection {
+        name: ".rodata.sceModuleInfo",
+        sh_type: ELF32_SHT_PROGBITS,
+        sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32,
+        data: mod_bytes,
+        nobits_size: 0u32,
+    })
+    symbols.push(Elf32ExtraSym {
+        name: "module_info", section_name: ".rodata.sceModuleInfo",
+        at: 0u32, size: 52u32, is_global: true, is_func: false,
+    })
+    relocs.push(Elf32ExtraReloc { section_name: ".rodata.sceModuleInfo", at: 32u32, symbol: "_gp", kind: RelocKind.Mips32 })
+    relocs.push(Elf32ExtraReloc { section_name: ".rodata.sceModuleInfo", at: 36u32, symbol: "__lib_ent_top", kind: RelocKind.Mips32 })
+    relocs.push(Elf32ExtraReloc { section_name: ".rodata.sceModuleInfo", at: 40u32, symbol: "__lib_ent_bottom", kind: RelocKind.Mips32 })
+    relocs.push(Elf32ExtraReloc { section_name: ".rodata.sceModuleInfo", at: 44u32, symbol: "__lib_stub_top", kind: RelocKind.Mips32 })
+    relocs.push(Elf32ExtraReloc { section_name: ".rodata.sceModuleInfo", at: 48u32, symbol: "__lib_stub_bottom", kind: RelocKind.Mips32 })
+
+    // 2. `.rodata.sceResident` (export table + NUL-terminated library names).
+    let res_bytes: Vec<u8> = []
+    res_bytes.push_u32_le(0xD632ACDBu32) // module_start NID
+    res_bytes.push_u32_le(0xF01D73A7u32) // module_info NID
+    res_bytes.push_u32_le(0u32)          // &module_start (R_MIPS_32 @ +8)
+    res_bytes.push_u32_le(0u32)          // &module_info  (R_MIPS_32 @ +12)
+    symbols.push(Elf32ExtraSym {
+        name: "__blood_psp_ent_table", section_name: ".rodata.sceResident",
+        at: 0u32, size: 16u32, is_global: false, is_func: false,
+    })
+    relocs.push(Elf32ExtraReloc { section_name: ".rodata.sceResident", at: 8u32, symbol: "module_start", kind: RelocKind.Mips32 })
+    relocs.push(Elf32ExtraReloc { section_name: ".rodata.sceResident", at: 12u32, symbol: "module_info", kind: RelocKind.Mips32 })
+
+    // 3. `.lib.ent` (16-byte syslib export entry).
+    let ent_bytes: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    ent_bytes.push_u32_le(0u32)          // libname = NULL (syslib)
+    ent_bytes.push(0u8); ent_bytes.push(0u8) // version [0, 0]
+    ent_bytes.push_u16_le(0x8000u16)     // SCE_LIB_AUTO_EXPORT
+    ent_bytes.push(4u8)                  // len = 4 words
+    ent_bytes.push(1u8)                  // vstubcount = 1 (module_info)
+    ent_bytes.push_u16_le(1u16)          // stubcount = 1 (module_start)
+    ent_bytes.push_u32_le(0u32)          // entrytable (R_MIPS_32 @ +12)
+    sections.push(Elf32ExtraSection {
+        name: ".lib.ent",
+        sh_type: ELF32_SHT_PROGBITS,
+        sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32,
+        data: ent_bytes,
+        nobits_size: 0u32,
+    })
+    symbols.push(Elf32ExtraSym {
+        name: "__blood_psp_ent_syslib", section_name: ".lib.ent",
+        at: 0u32, size: 16u32, is_global: true, is_func: false,
+    })
+    relocs.push(Elf32ExtraReloc { section_name: ".lib.ent", at: 12u32, symbol: "__blood_psp_ent_table", kind: RelocKind.Mips32 })
+
+    // 4. Per-library `.lib.stub`, `.rodata.sceNid.<Lib>`, `.sceStub.text.<Lib>`, and library name in `.rodata.sceResident`.
+    let stub_tbl_bytes: Vec<u8> = []
+    for li in 0u64..libs.len() {
+        let lib = libs[li].lib
+        let funcs = libs[li].funcs
+        let n = funcs.len()
+
+        // Align `.rodata.sceResident` to 4 bytes and append library name.
+        while (res_bytes.len() & 3u64) != 0u64 { res_bytes.push(0u8) }
+        let libname_off = res_bytes.len().to_u32()
+        for ci in 0u64..lib.len() { res_bytes.push(lib.byte(ci)) }
+        res_bytes.push(0u8)
+        let libname_sym = "__blood_psp_libname_${lib}"
+        symbols.push(Elf32ExtraSym {
+            name: libname_sym.clone(), section_name: ".rodata.sceResident",
+            at: libname_off, size: (lib.len() + 1u64).to_u32(), is_global: false, is_func: false,
+        })
+
+        // `.rodata.sceNid.<Lib>`
+        let nid_sec = ".rodata.sceNid.${lib}"
+        let nid_bytes: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+        for fi in 0u64..n { nid_bytes.push_u32_le(funcs[fi].nid) }
+        let nid_sym = "__blood_psp_nid_${lib}"
+        sections.push(Elf32ExtraSection {
+            name: nid_sec.clone(),
+            sh_type: ELF32_SHT_PROGBITS,
+            sh_flags: ELF32_SHF_ALLOC,
+            sh_addralign: 4u32,
+            data: nid_bytes,
+            nobits_size: 0u32,
+        })
+        symbols.push(Elf32ExtraSym {
+            name: nid_sym.clone(), section_name: nid_sec,
+            at: 0u32, size: (n * 4u64).to_u32(), is_global: false, is_func: false,
+        })
+
+        // `.sceStub.text.<Lib>` (8-byte `jr $ra; nop` trampolines).
+        let stub_sec = ".sceStub.text.${lib}"
+        let stub_bytes: Vec<u8> = Vec.with_capacity<u8>(n * 8u64)
+        let stub_base_sym = "__blood_psp_stub_base_${lib}"
+        symbols.push(Elf32ExtraSym {
+            name: stub_base_sym.clone(), section_name: stub_sec.clone(),
+            at: 0u32, size: 0u32, is_global: true, is_func: false,
+        })
+        for fi in 0u64..n {
+            let off = stub_bytes.len().to_u32()
+            stub_bytes.push_u32_le(0x03E0_0008u32) // jr $ra
+            stub_bytes.push_u32_le(0x0000_0000u32) // nop
+            symbols.push(Elf32ExtraSym {
+                name: funcs[fi].symbol.clone(), section_name: stub_sec.clone(),
+                at: off, size: 8u32, is_global: true, is_func: true,
+            })
+        }
+        sections.push(Elf32ExtraSection {
+            name: stub_sec,
+            sh_type: ELF32_SHT_PROGBITS,
+            sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_EXECINSTR,
+            sh_addralign: 4u32,
+            data: stub_bytes,
+            nobits_size: 0u32,
+        })
+
+        // 20-byte `SceLibraryStubTable` entry in `.lib.stub`.
+        let entry_off = stub_tbl_bytes.len().to_u32()
+        stub_tbl_bytes.push_u32_le(0u32)          // libname (R_MIPS_32 @ +0)
+        stub_tbl_bytes.push(0x11u8); stub_tbl_bytes.push(0x00u8) // version [0x11, 0x00]
+        stub_tbl_bytes.push_u16_le(0x4001u16)     // attribute
+        stub_tbl_bytes.push(5u8)                  // len = 5 words
+        stub_tbl_bytes.push(0u8)                  // vstubcount = 0
+        stub_tbl_bytes.push_u16_le(n.to_u16())    // stubcount = n
+        stub_tbl_bytes.push_u32_le(0u32)          // nidtable (R_MIPS_32 @ +12)
+        stub_tbl_bytes.push_u32_le(0u32)          // stubtable (R_MIPS_32 @ +16)
+        symbols.push(Elf32ExtraSym {
+            name: "__blood_psp_stub_entry_${lib}", section_name: ".lib.stub",
+            at: entry_off, size: 20u32, is_global: true, is_func: false,
+        })
+        relocs.push(Elf32ExtraReloc { section_name: ".lib.stub", at: entry_off, symbol: libname_sym, kind: RelocKind.Mips32 })
+        relocs.push(Elf32ExtraReloc { section_name: ".lib.stub", at: entry_off + 12u32, symbol: nid_sym, kind: RelocKind.Mips32 })
+        relocs.push(Elf32ExtraReloc { section_name: ".lib.stub", at: entry_off + 16u32, symbol: stub_base_sym, kind: RelocKind.Mips32 })
+    }
+
+    sections.push(Elf32ExtraSection {
+        name: ".rodata.sceResident",
+        sh_type: ELF32_SHT_PROGBITS,
+        sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32,
+        data: res_bytes,
+        nobits_size: 0u32,
+    })
+    if stub_tbl_bytes.len() > 0u64 {
+        sections.push(Elf32ExtraSection {
+            name: ".lib.stub",
+            sh_type: ELF32_SHT_PROGBITS,
+            sh_flags: ELF32_SHF_ALLOC,
+            sh_addralign: 4u32,
+            data: stub_tbl_bytes,
+            nobits_size: 0u32,
+        })
+    }
+
+    PspNativePrxTables { sections, symbols, relocs }
+}
+
+/// Format a 27-byte NUL-padded ASCII module name for LLVM IR `[27 x i8] c"..."`.
+priv fn psp_mod_name_ir(name: str) -> str {
+    let n = if name.len() > 27u64 { 27u64 } else { name.len() }
+    let sub: str = name[0u64..n].clone()
+    let out: str = llvm_bytes(sub)
+    let i = n
+    while i < 27u64 {
+        out.push("\\00")
+        i = i + 1u64
+    }
+    out
+}
+
+/// Emit all 6 Sony PSP PRX ELF32 sections (`SceModuleInfo`, `.lib.ent`, `.lib.stub`,
+/// `.rodata.sceResident`, `.rodata.sceNid.*`, `.sceStub.text.*`) plus `@environ` into `entry.ll`,
+/// and register the PRX tables in `traps.allocs` (`@llvm.used`) so they are never stripped.
+pub fn push_psp_prx_sections(mut out: str, mut traps: TrapSiteTable, mod_name: str, mod_attr: u16 = 0u16, imports: Vec<PspImportStub> = []) fails { BodyGap } {
+    let libs = psp_group_import_stubs(imports)?
+
+    out.push("\n; === Sony PSP Bare-Metal PRX Metadata & Kernel NID Stubs ===\n")
+    // Linker-provided section boundary symbols (`psp_prx.ld`) + pure-Blood `module_start`.
+    out.push("@_gp = external global i8\n")
+    out.push("@__lib_ent_top = external global i8\n")
+    out.push("@__lib_ent_bottom = external global i8\n")
+    out.push("@__lib_stub_top = external global i8\n")
+    out.push("@__lib_stub_bottom = external global i8\n")
+    out.push("declare i32 @module_start(i32, ptr)\n")
+    out.push("declare i32 @blood_psp_thread_entry(i32, ptr)\n")
+    out.push("define i32 @__blood_psp_thread_entry_addr() nounwind {\n  ret i32 ptrtoint (ptr @blood_psp_thread_entry to i32)\n}\n")
+    out.push("@__blood_psp_bare_state = global [16 x i32] zeroinitializer, align 8\n")
+    out.push("define i32 @__blood_psp_bare_state_addr() nounwind {\n  ret i32 ptrtoint (ptr @__blood_psp_bare_state to i32)\n}\n")
+    // Non-recursive bare-metal emulated TLS (`-femulated-tls`) backed by a static 8 KB BSS pool
+    // (must not use a Blood `@export` wrapper, which would itself read TLS and recurse).
+    out.push("declare void @llvm.memcpy.p0.p0.i32(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i32, i1 immarg)\n")
+    out.push("@__blood_psp_emutls_pool = internal global [8192 x i8] zeroinitializer, align 16\n")
+    out.push("@__blood_psp_emutls_cur = internal global i32 0, align 4\n")
+    out.push("define ptr @__emutls_get_address(ptr %obj) nounwind {\n")
+    out.push("entry:\n")
+    out.push("  %locp = getelementptr inbounds i8, ptr %obj, i32 8\n")
+    out.push("  %cur = load ptr, ptr %locp, align 4\n")
+    out.push("  %has = icmp ne ptr %cur, null\n")
+    out.push("  br i1 %has, label %done, label %alloc\n")
+    out.push("alloc:\n")
+    out.push("  %sz = load i32, ptr %obj, align 4\n")
+    out.push("  %al0 = getelementptr inbounds i8, ptr %obj, i32 4\n")
+    out.push("  %al1 = load i32, ptr %al0, align 4\n")
+    out.push("  %al_lt = icmp ult i32 %al1, 16\n")
+    out.push("  %al = select i1 %al_lt, i32 16, i32 %al1\n")
+    out.push("  %mask = sub i32 %al, 1\n")
+    out.push("  %nmask = xor i32 %mask, -1\n")
+    out.push("  %off0 = load i32, ptr @__blood_psp_emutls_cur, align 4\n")
+    out.push("  %off1 = add i32 %off0, %mask\n")
+    out.push("  %off = and i32 %off1, %nmask\n")
+    out.push("  %next = add i32 %off, %sz\n")
+    out.push("  store i32 %next, ptr @__blood_psp_emutls_cur, align 4\n")
+    out.push("  %mem = getelementptr inbounds [8192 x i8], ptr @__blood_psp_emutls_pool, i32 0, i32 %off\n")
+    out.push("  %tplp = getelementptr inbounds i8, ptr %obj, i32 12\n")
+    out.push("  %tpl = load ptr, ptr %tplp, align 4\n")
+    out.push("  %has_tpl = icmp ne ptr %tpl, null\n")
+    out.push("  br i1 %has_tpl, label %copy, label %publish\n")
+    out.push("copy:\n")
+    out.push("  call void @llvm.memcpy.p0.p0.i32(ptr %mem, ptr %tpl, i32 %sz, i1 false)\n")
+    out.push("  br label %publish\n")
+    out.push("publish:\n")
+    out.push("  store ptr %mem, ptr %locp, align 4\n")
+    out.push("  ret ptr %mem\n")
+    out.push("done:\n")
+    out.push("  ret ptr %cur\n")
+    out.push("}\n")
+    // Define `@environ` directly for bare-metal PSP (no libc/newlib).
+    out.push("@environ = global ptr null, align 4\n\n")
+
+    // 1. `.rodata.sceModuleInfo` — `SceModuleInfo` (exact size: 52 bytes).
+    let padded_name = psp_mod_name_ir(mod_name)
+    out.push("@module_info = constant { i16, [2 x i8], [27 x i8], i8, ptr, ptr, ptr, ptr, ptr } {\n")
+    out.push("  i16 ${mod_attr.to_u64()},\n")
+    out.push("  [2 x i8] c\"\\00\\01\",\n")
+    out.push("  [27 x i8] c\"${padded_name}\",\n")
+    out.push("  i8 0,\n")
+    out.push("  ptr @_gp,\n")
+    out.push("  ptr @__lib_ent_top,\n")
+    out.push("  ptr @__lib_ent_bottom,\n")
+    out.push("  ptr @__lib_stub_top,\n")
+    out.push("  ptr @__lib_stub_bottom\n")
+    out.push("}, section \".rodata.sceModuleInfo\", align 4\n\n")
+
+    // 2. `.rodata.sceResident` export entry table + `.lib.ent` (exact size: 16 bytes).
+    // NIDs first (funcs then vars): module_start = 0xD632ACDB, module_info = 0xF01D73A7.
+    out.push("@__blood_psp_ent_table = private constant { i32, i32, ptr, ptr } {\n")
+    out.push("  i32 3593645275,\n")
+    out.push("  i32 4028461991,\n")
+    out.push("  ptr @module_start,\n")
+    out.push("  ptr @module_info\n")
+    out.push("}, section \".rodata.sceResident\", align 4\n")
+    out.push("@__blood_psp_ent_syslib = constant { ptr, [2 x i8], i16, i8, i8, i16, ptr } {\n")
+    out.push("  ptr null,\n")
+    out.push("  [2 x i8] c\"\\00\\00\",\n")
+    out.push("  i16 -32768,\n")
+    out.push("  i8 4,\n")
+    out.push("  i8 1,\n")
+    out.push("  i16 1,\n")
+    out.push("  ptr @__blood_psp_ent_table\n")
+    out.push("}, section \".lib.ent\", align 4\n\n")
+
+    traps.allocs.push(used_row("@module_info"))
+    traps.allocs.push(used_row("@__blood_psp_ent_syslib"))
+
+    // 3. Per-library `.rodata.sceResident`, `.rodata.sceNid.<Lib>`, `.sceStub.text.<Lib>`, `.lib.stub`.
+    for li in 0u64..libs.len() {
+        let lib = libs[li].lib
+        let funcs = libs[li].funcs
+        let n = funcs.len()
+        let name_len = lib.len() + 1u64
+
+        // Library name string in `.rodata.sceResident`.
+        out.push("@__blood_psp_libname_${lib} = private constant [${name_len} x i8] c\"${lib}\\00\", section \".rodata.sceResident\", align 4\n")
+
+        // Contiguous `u32` NID array in `.rodata.sceNid.<Lib>`.
+        let nid_items: Vec<str> = Vec.with_capacity(n)
+        for fi in 0u64..n {
+            nid_items.push("i32 ${funcs[fi].nid.to_u64()}")
+        }
+        out.push("@__blood_psp_nid_${lib} = private constant [${n} x i32] [ ${c_join(nid_items)} ], section \".rodata.sceNid.${lib}\", align 4\n")
+
+        // External label for the start of `.sceStub.text.<Lib>` emitted by `module asm` below.
+        out.push("@__blood_psp_stub_base_${lib} = external global i8\n")
+
+        // 20-byte `SceLibraryStubTable` entry in `.lib.stub`.
+        // version = [0x11, 0x00], attribute = 0x4001 (16385), len = 5 words, vstubcount = 0.
+        out.push("@__blood_psp_stub_entry_${lib} = constant { ptr, [2 x i8], i16, i8, i8, i16, ptr, ptr } {\n")
+        out.push("  ptr @__blood_psp_libname_${lib},\n")
+        out.push("  [2 x i8] c\"\\11\\00\",\n")
+        out.push("  i16 16385,\n")
+        out.push("  i8 5,\n")
+        out.push("  i8 0,\n")
+        out.push("  i16 ${n},\n")
+        out.push("  ptr @__blood_psp_nid_${lib},\n")
+        out.push("  ptr @__blood_psp_stub_base_${lib}\n")
+        out.push("}, section \".lib.stub\", align 4\n")
+
+        traps.allocs.push(used_row("@__blood_psp_stub_entry_${lib}"))
+
+        // Contiguous 8-byte `jr $ra; nop` (`0x03E00008`, `0x00000000`) trampolines in `.sceStub.text.<Lib>`.
+        out.push("module asm \".section .sceStub.text.${lib},\\22ax\\22,@progbits\"\n")
+        out.push("module asm \".set push\"\n")
+        out.push("module asm \".set noreorder\"\n")
+        out.push("module asm \".balign 4\"\n")
+        out.push("module asm \".globl __blood_psp_stub_base_${lib}\"\n")
+        out.push("module asm \"__blood_psp_stub_base_${lib}:\"\n")
+        for fi in 0u64..n {
+            let fname = funcs[fi].symbol
+            let stub_sym = if funcs[fi].argc > 4u8 { "__psp_raw_${fname}" } else { fname }
+            out.push("module asm \".globl ${stub_sym}\"\n")
+            out.push("module asm \".type ${stub_sym}, @function\"\n")
+            out.push("module asm \"${stub_sym}:\"\n")
+            out.push("module asm \"  .word 0x03e00008\"\n")
+            out.push("module asm \"  .word 0x00000000\"\n")
+            out.push("module asm \".size ${stub_sym}, 8\"\n")
+        }
+        out.push("module asm \".set pop\"\n")
+        out.push("module asm \".text\"\n")
+        // O32-stack -> PSP kernel EABI32 (`$t0..$t3`) bridges for >4-arg syscalls.
+        for fi in 0u64..n {
+            if funcs[fi].argc > 4u8 {
+                let fname = funcs[fi].symbol
+                let argc = funcs[fi].argc
+                out.push("module asm \".set push\"\n")
+                out.push("module asm \".set noreorder\"\n")
+                out.push("module asm \".balign 4\"\n")
+                out.push("module asm \".globl ${fname}\"\n")
+                out.push("module asm \".type ${fname}, @function\"\n")
+                out.push("module asm \"${fname}:\"\n")
+                if argc >= 5u8 { out.push("module asm \"  lw $8, 16($29)\"\n") }
+                if argc >= 6u8 { out.push("module asm \"  lw $9, 20($29)\"\n") }
+                if argc >= 7u8 { out.push("module asm \"  lw $10, 24($29)\"\n") }
+                if argc >= 8u8 { out.push("module asm \"  lw $11, 28($29)\"\n") }
+                out.push("module asm \"  j __psp_raw_${fname}\"\n")
+                out.push("module asm \"  nop\"\n")
+                out.push("module asm \".set pop\"\n")
+            }
+        }
+        out.push("\n")
+    }
+}
+
+test "psp_prx data-driven grouping deduplicates, sorts deterministically, and rejects conflicts" {
+    let grouped = psp_group_import_stubs([
+        PspImportStub { lib: "TestLibB", nid: 0x22222222u32, symbol: "test_b_hi", argc: 2u8 },
+        PspImportStub { lib: "TestLibA", nid: 0x11111111u32, symbol: "test_a_one", argc: 3u8 },
+        PspImportStub { lib: "TestLibA", nid: 0x11111111u32, symbol: "test_a_one", argc: 5u8 },
+        PspImportStub { lib: "TestLibB", nid: 0x10101010u32, symbol: "test_b_lo", argc: 1u8 },
+    ])?
+    assert grouped.len() == 2u64
+    assert grouped[0u64].lib == "TestLibA"
+    assert grouped[0u64].funcs.len() == 1u64
+    assert grouped[0u64].funcs[0u64].symbol == "test_a_one"
+    assert grouped[0u64].funcs[0u64].argc == 5u8
+    assert grouped[1u64].lib == "TestLibB"
+    assert grouped[1u64].funcs.len() == 2u64
+    assert grouped[1u64].funcs[0u64].symbol == "test_b_lo"
+    assert grouped[1u64].funcs[1u64].symbol == "test_b_hi"
+
+    // Native ELF32 PRX builder produces all 6 sections with zero Clang involvement.
+    let nat = psp_build_native_prx_sections("TEST_MOD", 0x0000u16, [
+        PspImportStub { lib: "TestLibA", nid: 0x11111111u32, symbol: "test_a_one", argc: 2u8 },
+    ])?
+    assert nat.sections.len() == 6u64
+    assert nat.symbols.len() >= 6u64
+    assert nat.relocs.len() >= 8u64
+
+    // Conflicting (lib, nid) for the same symbol must fail cleanly.
+    let conflict_failed = try {
+        let _ = psp_group_import_stubs([
+            PspImportStub { lib: "TestLibA", nid: 0x11111111u32, symbol: "dup_sym", argc: 1u8 },
+            PspImportStub { lib: "TestLibB", nid: 0x11111111u32, symbol: "dup_sym", argc: 1u8 },
+        ])?
+        false
+    } catch { BodyGap { .. } => true }
+    assert conflict_failed
+}

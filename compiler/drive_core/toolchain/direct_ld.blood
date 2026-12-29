@@ -48,7 +48,7 @@ pub fn link_can_use_direct_ld(target: Target, cc_prog: str, lld: LinkLld) -> boo
     match target.obj_format() {
         compiler.ObjFormat.MachO => true
         compiler.ObjFormat.Elf => !target.is_android() && !(lld is LinkLld.Absent)
-        compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm => false
+        compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm | compiler.ObjFormat.Elf32Mips => false
     }
 }
 

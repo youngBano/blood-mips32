@@ -1,0 +1,615 @@
+/// Direct non-LLVM MIPS32 / Sony PSP Allegrex native object emission from a `ClosedBundle`.
+///
+/// Bypasses Clang/LLVM entirely: decodes every reachable `FinalUnit` and `FinalConst` from
+/// `ClosedBundle`, emits `.rodata` constants, lowers every BIR function through
+/// `compiler.lower_mips32_add_fn`, and writes a PRX-compatible Allegrex ELF32 `.o` file.
+namespace blood.emit;
+
+priv fn mips32_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn mips32_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn mips32_push_u64_le(mut out: Vec<u8>, v: u64) {
+    mips32_push_u32_le(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+    mips32_push_u32_le(mut out, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Serialize a baked `BirConstNode` tree into little-endian 32-bit target bytes for `.rodata`.
+priv fn mips32_bake_const_node(nodes: [compiler.BirConstNode], idx: u32, mut out: Vec<u8>) {
+    if idx.to_u64() >= nodes.len() { return }
+    match nodes[idx.to_u64()] {
+        compiler.BirConstNode.Unit => ()
+        compiler.BirConstNode.Bool { value } => out.push(if value { 1u8 } else { 0u8 })
+        compiler.BirConstNode.Scalar { scalar, bits } => {
+            match scalar {
+                compiler.BirScalar.I8 | .U8 => out.push((bits & 0xFFu64).to_u8())
+                compiler.BirScalar.I16 | .U16 => mips32_push_u16_le(mut out, (bits & 0xFFFFu64).to_u16())
+                compiler.BirScalar.I32 | .U32 | .F32 => mips32_push_u32_le(mut out, (bits & 0xFFFF_FFFFu64).to_u32())
+                compiler.BirScalar.I64 | .U64 | .F64 => mips32_push_u64_le(mut out, bits)
+                _ => mips32_push_u32_le(mut out, (bits & 0xFFFF_FFFFu64).to_u32())
+            }
+        }
+        compiler.BirConstNode.Array { items } | compiler.BirConstNode.Tuple { items } => {
+            for child in items {
+                mips32_bake_const_node(nodes, child, mut out)
+            }
+        }
+        compiler.BirConstNode.Struct { fields, .. } => {
+            for f in fields {
+                mips32_bake_const_node(nodes, f.value, mut out)
+            }
+        }
+        compiler.BirConstNode.Str { value } => {
+            for i in 0u64..value.len() { out.push(value.byte(i)) }
+        }
+        _ => ()
+    }
+}
+
+priv fn mips32_unit_symbol_name(ui: u64, cu: blood.query.FinalUnit, f: compiler.BirFunction) -> str {
+    if f.export_name is Option.Some(ename) && ename != "" {
+        return ename.clone()
+    }
+    match cu.unit.symbol {
+        Option.Some(compiler.SymbolName.Private { name, .. }) => {
+            if name == "s_min" || name == "s_max" || name == "bswap32" || name == "bitrev32" {
+                return "__blood_u_${ui}.${name}"
+            }
+            "__blood_u_${ui}"
+        }
+        Option.Some(compiler.SymbolName.Public { qualified, .. }) => {
+            if qualified.ends_with(".s_min") || qualified.ends_with(".s_max")
+                || qualified.ends_with(".bswap32") || qualified.ends_with(".bitrev32") {
+                return "__blood_u_${ui}.${qualified}"
+            }
+            "__blood_u_${ui}"
+        }
+        _ => "__blood_u_${ui}"
+    }
+}
+
+/// Recursively intern a type node from a `NominalLayout`'s local `types`/`defs` into `m`,
+/// returning the `BirTypeNode` index in `m.types`.
+priv fn mips32_intern_nom_ty(
+    src_types: Vec<compiler.BirTypeNode>,
+    src_defs: Vec<blood.link.LayoutId>,
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    ty_idx: u32,
+    mut def_by_lid: Map<blood.link.LayoutId, u32>,
+    mut next_def: u32,
+    mut m: compiler.BirModule,
+) -> u32 {
+    if ty_idx.to_u64() >= src_types.len() { return 0u32 }
+    let mapped: compiler.BirTypeNode = match src_types[ty_idx.to_u64()] {
+        compiler.BirTypeNode.Struct { def } => {
+            let new_def = if def.to_u64() < src_defs.len() {
+                mips32_intern_nominal(src_defs[def.to_u64()], nominals, mut def_by_lid, mut next_def, mut m)
+            } else { def }
+            compiler.BirTypeNode.Struct { def: new_def }
+        }
+        compiler.BirTypeNode.Enum { def } => {
+            let new_def = if def.to_u64() < src_defs.len() {
+                mips32_intern_nominal(src_defs[def.to_u64()], nominals, mut def_by_lid, mut next_def, mut m)
+            } else { def }
+            compiler.BirTypeNode.Enum { def: new_def }
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            let out: Vec<u32> = [mips32_intern_nom_ty(src_types, src_defs, nominals, it, mut def_by_lid, mut next_def, mut m) for it in items]
+            compiler.BirTypeNode.Tuple { items: out }
+        }
+        compiler.BirTypeNode.Array { elem, len } => {
+            let e = mips32_intern_nom_ty(src_types, src_defs, nominals, elem, mut def_by_lid, mut next_def, mut m)
+            compiler.BirTypeNode.Array { elem: e, len }
+        }
+        compiler.BirTypeNode.Slice { elem } => {
+            let e = mips32_intern_nom_ty(src_types, src_defs, nominals, elem, mut def_by_lid, mut next_def, mut m)
+            compiler.BirTypeNode.Slice { elem: e }
+        }
+        compiler.BirTypeNode.Buf { elem } => {
+            let e = mips32_intern_nom_ty(src_types, src_defs, nominals, elem, mut def_by_lid, mut next_def, mut m)
+            compiler.BirTypeNode.Buf { elem: e }
+        }
+        compiler.BirTypeNode.View { elem } => {
+            let e = mips32_intern_nom_ty(src_types, src_defs, nominals, elem, mut def_by_lid, mut next_def, mut m)
+            compiler.BirTypeNode.View { elem: e }
+        }
+        compiler.BirTypeNode.Mut { elem } => {
+            let e = mips32_intern_nom_ty(src_types, src_defs, nominals, elem, mut def_by_lid, mut next_def, mut m)
+            compiler.BirTypeNode.Mut { elem: e }
+        }
+        compiler.BirTypeNode.RuntimeCell { kind, elem } => {
+            let e = mips32_intern_nom_ty(src_types, src_defs, nominals, elem, mut def_by_lid, mut next_def, mut m)
+            compiler.BirTypeNode.RuntimeCell { kind, elem: e }
+        }
+        other => other.clone()
+    }
+    let idx = m.types.len().to_u32()
+    m.types.push(mapped)
+    idx
+}
+
+/// Intern `lid` (if not already present in `def_by_lid`) into `m.structs` / `m.enums` at `def_id`.
+priv fn mips32_intern_nominal_at(
+    lid: blood.link.LayoutId,
+    def_id: u32,
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    mut def_by_lid: Map<blood.link.LayoutId, u32>,
+    mut next_def: u32,
+    mut m: compiler.BirModule,
+) {
+    def_by_lid.insert(lid, def_id)
+    let Option.Some(nom) = nominals.lookup(lid) else { return }
+    match nom {
+        blood.link.NominalLayout.Struct { fields, field_ranges, types, defs, repr, align, linear, interior_mut, copy, .. } => {
+            let fs: Vec<compiler.BirField> = [
+                compiler.BirField {
+                    name: f.name.clone(),
+                    ty: mips32_intern_nom_ty(types, defs, nominals, f.ty, mut def_by_lid, mut next_def, mut m),
+                    align: f.align,
+                    private: f.private,
+                }
+                for f in fields
+            ]
+            m.structs.push(compiler.BirStructDef { def: def_id, fields: fs, field_ranges, repr, align, linear, interior_mut, copy })
+            m.struct_order.push(def_id)
+        }
+        blood.link.NominalLayout.Enum { variants, group, types, defs, repr, align, linear, copy, .. } => {
+            let g_ids: Vec<u32> = [mips32_intern_nominal(gd, nominals, mut def_by_lid, mut next_def, mut m) for gd in group]
+            let vs: Vec<compiler.BirVariantDef> = [
+                compiler.BirVariantDef {
+                    name: v.name.clone(),
+                    fields: [
+                        compiler.BirField {
+                            name: f.name.clone(),
+                            ty: mips32_intern_nom_ty(types, defs, nominals, f.ty, mut def_by_lid, mut next_def, mut m),
+                            align: f.align,
+                            private: f.private,
+                        }
+                        for f in v.fields
+                    ],
+                    field_ranges: v.field_ranges.clone(),
+                }
+                for v in variants
+            ]
+            m.enums.push(compiler.BirEnumDef { def: def_id, variants: vs, group: g_ids, repr, align, linear, copy })
+            m.enum_order.push(def_id)
+        }
+    }
+}
+
+priv fn mips32_intern_nominal(
+    lid: blood.link.LayoutId,
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    mut def_by_lid: Map<blood.link.LayoutId, u32>,
+    mut next_def: u32,
+    mut m: compiler.BirModule,
+) -> u32 {
+    if def_by_lid.lookup(lid) is Option.Some(existing) { return existing }
+    let def_id = next_def
+    next_def += 1u32
+    mips32_intern_nominal_at(lid, def_id, nominals, mut def_by_lid, mut next_def, mut m)
+    def_id
+}
+
+/// Emit a complete ELF32 MIPS `.o` directly from `prog` for `target` without Clang/LLVM.
+pub fn emit_mips32_native_object(prog: blood.query.ClosedBundle, target: compiler.LlvmTarget) -> Vec<u8> fails { EmitFault } {
+    let prof = compiler.target_profile(target)
+    let a = compiler.mips32_new_for(prof.mips_features())
+    let os_tag = prof.os_tag().to_i32()
+
+    // 1. Emit every constant into `.rodata` or its custom `@section` / `@align` extra section.
+    let const_by_hash = Map.new<blood.Hash, blood.link.UnitId>()
+    let const_u8_by_id = Map.new<blood.link.UnitId, u8>()
+    let const_sym_by_id = Map.new<blood.link.UnitId, str>()
+    let extra_sections: Vec<compiler.Elf32ExtraSection> = []
+    let extra_syms: Vec<compiler.Elf32ExtraSym> = []
+    let extra_relocs: Vec<compiler.Elf32ExtraReloc> = []
+    let extra_sec_by_name = Map.new<str, u64>()
+    for ci in 0u64..prog.consts.len() {
+        let fc = prog.consts[ci]
+        const_by_hash.insert(fc.baked.def, fc.id)
+        let csym = "__blood_const_${ci}"
+        const_sym_by_id.insert(fc.id, csym.clone())
+        if fc.baked.root.to_u64() < fc.baked.nodes.len() {
+            if fc.baked.nodes[fc.baked.root.to_u64()] is compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits } {
+                const_u8_by_id.insert(fc.id, (bits & 0xFFu64).to_u8())
+            }
+            if fc.baked.nodes[fc.baked.root.to_u64()] is compiler.BirConstNode.Str { value } {
+                let bytes_sym = "${csym}.bytes"
+                let raw: Vec<u8> = []
+                for bi in 0u64..value.len() { raw.push(value.byte(bi)) }
+                raw.push(0u8)
+                compiler.mips32_add_rodata_const(mut a, bytes_sym.clone(), raw.view_of())
+                let desc: Vec<u8> = []
+                mips32_push_u32_le(mut desc, 0u32) // ptr patched by R_MIPS_32 -> bytes_sym
+                mips32_push_u32_le(mut desc, 0u32) // pad
+                mips32_push_u64_le(mut desc, value.len()) // len
+                mips32_push_u64_le(mut desc, 0u64) // owner (static)
+                let sec_name = ".rodata.str_desc"
+                let off: u32 = if extra_sec_by_name.lookup(sec_name) is Option.Some(sidx) {
+                    while (extra_sections[sidx].data.len() % 8u64) != 0u64 { extra_sections[sidx].data.push(0u8) }
+                    let o = extra_sections[sidx].data.len().to_u32()
+                    extra_sections[sidx].data.push_bytes(desc.view_of())
+                    o
+                } else {
+                    let sidx = extra_sections.len()
+                    extra_sec_by_name.insert(sec_name.clone(), sidx)
+                    extra_sections.push(compiler.Elf32ExtraSection {
+                        name: sec_name.clone(),
+                        sh_type: compiler.ELF32_SHT_PROGBITS,
+                        sh_flags: compiler.ELF32_SHF_ALLOC,
+                        sh_addralign: 8u32,
+                        data: desc,
+                        nobits_size: 0u32,
+                    })
+                    0u32
+                }
+                extra_syms.push(compiler.Elf32ExtraSym {
+                    name: csym, section_name: sec_name.clone(), at: off, size: 24u32,
+                    is_global: fc.baked.used, is_func: false,
+                })
+                extra_relocs.push(compiler.Elf32ExtraReloc {
+                    section_name: sec_name, at: off, symbol: bytes_sym, kind: compiler.RelocKind.Mips32,
+                })
+                continue
+            }
+        }
+        let cbytes: Vec<u8> = []
+        mips32_bake_const_node(fc.baked.nodes.view_of(), fc.baked.root, mut cbytes)
+        if cbytes.len() == 0u64 { cbytes.push(0u8) }
+        let calign: u32 = if fc.baked.align > 4u32 { fc.baked.align } else { 4u32 }
+        let target_sec: Option<str> = if fc.baked.section is Option.Some(sn) && sn.len() > 0u64 {
+            Option.Some(sn.clone())
+        } else if calign > 4u32 {
+            Option.Some(".rodata.aligned")
+        } else {
+            Option.None
+        }
+        if target_sec is Option.Some(sec_name) {
+            if extra_sec_by_name.lookup(sec_name) is Option.Some(sidx) {
+                if calign > extra_sections[sidx].sh_addralign { extra_sections[sidx].sh_addralign = calign }
+                while (extra_sections[sidx].data.len() % calign.to_u64()) != 0u64 { extra_sections[sidx].data.push(0u8) }
+                let off = extra_sections[sidx].data.len().to_u32()
+                extra_sections[sidx].data.push_bytes(cbytes.view_of())
+                extra_syms.push(compiler.Elf32ExtraSym {
+                    name: csym, section_name: sec_name.clone(), at: off, size: cbytes.len().to_u32(),
+                    is_global: fc.baked.used, is_func: false,
+                })
+            } else {
+                let sidx = extra_sections.len()
+                extra_sec_by_name.insert(sec_name.clone(), sidx)
+                extra_sections.push(compiler.Elf32ExtraSection {
+                    name: sec_name.clone(),
+                    sh_type: compiler.ELF32_SHT_PROGBITS,
+                    sh_flags: compiler.ELF32_SHF_ALLOC,
+                    sh_addralign: calign,
+                    data: cbytes.clone(),
+                    nobits_size: 0u32,
+                })
+                extra_syms.push(compiler.Elf32ExtraSym {
+                    name: csym, section_name: sec_name.clone(), at: 0u32, size: cbytes.len().to_u32(),
+                    is_global: fc.baked.used, is_func: false,
+                })
+            }
+        } else {
+            compiler.mips32_add_rodata_const(mut a, csym, cbytes.view_of())
+        }
+    }
+
+    // 2. Decode all units and assign stable ELF symbol names (honoring `@export`).
+    let decoded: Vec<blood.link.DecodedClosed> = Vec.with_capacity<blood.link.DecodedClosed>(prog.units.len())
+    let unit_syms: Vec<str> = Vec.with_capacity<str>(prog.units.len())
+    let unit_sym_by_id = Map.new<blood.link.UnitId, str>()
+    let unit_idx_by_id = Map.new<blood.link.UnitId, u64>()
+    let export_roots: Vec<u64> = []
+    for ui in 0u64..prog.units.len() {
+        let cu = prog.units[ui]
+        let dec = emit_decode_unit_with(cu, prog, const_by_hash, const_u8_by_id)?
+        let sym = mips32_unit_symbol_name(ui, cu, dec.function)
+        if dec.function.export_name is Option.Some(ename) && ename != "" {
+            let is_std_export = match cu.unit.symbol {
+                Option.Some(compiler.SymbolName.Public { qualified, .. }) => qualified.starts_with("std.")
+                Option.Some(compiler.SymbolName.Private { file, .. }) => file.starts_with("std/") || file.starts_with("std\\")
+                _ => false
+            }
+            if !is_std_export {
+                export_roots.push(ui)
+            }
+        }
+        unit_sym_by_id.insert(cu.id, sym.clone())
+        unit_idx_by_id.insert(cu.id, ui)
+        unit_syms.push(sym)
+        decoded.push(dec)
+    }
+
+    // 2b. Compute the exact call-graph closure reachable from `@export` roots and/or `prog.entry`
+    // so unreachable `std.rt` / SIMD / target-dead units are never lowered.
+    let active: Vec<bool> = Vec.with_capacity<bool>(decoded.len())
+    let entry_unit_opt: Option<u64> = match prog.entry {
+        blood.query.BundleEntry.Main { entry_unit, .. } if entry_unit < decoded.len() => Option.Some(entry_unit)
+        _ => Option.None
+    }
+    let seeds: Vec<u64> = []
+    for r in export_roots { seeds.push(r) }
+    if entry_unit_opt is Option.Some(eu) { seeds.push(eu) }
+    if seeds.len() > 0u64 {
+        for _ in 0u64..decoded.len() { active.push(false) }
+        let queue: Vec<u64> = []
+        for r in seeds {
+            if !active[r] {
+                active[r] = true
+                queue.push(r)
+            }
+        }
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1u64
+            let d = decoded[cur]
+            for ri in 0u64..d.refs.len() {
+                if d.refs[ri] is Option.Some(blood.link.DefRef.Unit { id }) {
+                    if unit_idx_by_id.lookup(id) is Option.Some(next_ui) && !active[next_ui] {
+                        active[next_ui] = true
+                        queue.push(next_ui)
+                    }
+                }
+            }
+        }
+    } else {
+        for _ in 0u64..decoded.len() { active.push(true) }
+    }
+
+    // 2c. Merge `prog.nominals` with every decoded unit's synthetic `f.fails` enum so
+    // `UnitRef.ResultOf` references to callee failure enums resolve cleanly in `m.enums`.
+    let all_nominals = prog.nominals.clone()
+    for ui in 0u64..decoded.len() {
+        let dec = decoded[ui]
+        if dec.function.fails is Option.Some(fen) && fen.def.to_u64() < dec.refs.len() {
+            if dec.refs[fen.def.to_u64()] is Option.Some(blood.link.DefRef.Layout { id: lid }) {
+                if !all_nominals.contains(lid) {
+                    let lay_defs: Vec<blood.link.LayoutId> = [
+                        match r {
+                            Option.Some(blood.link.DefRef.Layout { id }) => id
+                            _ => blood.link.layout_id_content(blood.zero_hash())
+                        }
+                        for r in dec.refs
+                    ]
+                    let grp: Vec<blood.link.LayoutId> = [
+                        if gd.to_u64() < lay_defs.len() { lay_defs[gd.to_u64()] } else { blood.link.layout_id_content(blood.zero_hash()) }
+                        for gd in fen.group
+                    ]
+                    all_nominals.insert(lid, blood.link.NominalLayout.Enum {
+                        id: lid,
+                        variants: fen.variants.clone(),
+                        group: grp,
+                        types: dec.types.clone(),
+                        defs: lay_defs,
+                        repr: fen.repr,
+                        align: fen.align,
+                        linear: fen.linear,
+                        copy: fen.copy,
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Lower each active decoded function directly into `Mips32Asm`.
+    for ui in 0u64..decoded.len() {
+        if !active[ui] { continue }
+        let dec = decoded[ui]
+        let sym = unit_syms[ui]
+        let fn_syms: Vec<compiler.AsmSymbol> = []
+        let c_syms: Vec<compiler.AsmSymbol> = []
+        for ri in 0u64..dec.refs.len() {
+            if dec.refs[ri] is Option.Some(blood.link.DefRef.Unit { id }) {
+                if unit_sym_by_id.lookup(id) is Option.Some(target_sym) {
+                    fn_syms.push(compiler.AsmSymbol { def: ri.to_u32(), symbol: target_sym })
+                }
+                if const_sym_by_id.lookup(id) is Option.Some(csym) {
+                    c_syms.push(compiler.AsmSymbol { def: ri.to_u32(), symbol: csym })
+                }
+            }
+        }
+        let m = compiler.BirModule {
+            entry: 0u32,
+            uses_arena: false,
+            uses_process: false,
+            structs: [],
+            struct_order: [],
+            enums: [],
+            enum_order: [],
+            consts: [],
+            const_order: [],
+            functions: [],
+            services: [],
+            names: [],
+            runtime: [],
+            strings: [],
+            refs: [],
+            types: dec.types.clone(),
+            baked: [],
+            bytes: std.buf.new<u8>(),
+        }
+        // Populate `m.structs` and `m.enums` for every `DefRef.Layout` referenced by this unit,
+        // plus any synthetic `f.fails` enum (which is not in `prog.nominals`), and size `m.refs`
+        // to cover every enum def id so `abi_memo_at`'s `enum_slots` never truncates them.
+        let def_by_lid = Map.new<blood.link.LayoutId, u32>()
+        let next_def: u32 = dec.refs.len().to_u32()
+        for ri in 0u64..dec.refs.len() {
+            if dec.refs[ri] is Option.Some(blood.link.DefRef.Layout { id }) {
+                mips32_intern_nominal_at(id, ri.to_u32(), all_nominals, mut def_by_lid, mut next_def, mut m)
+            }
+        }
+        if dec.function.fails is Option.Some(fen) {
+            let has_fen = false
+            for e in m.enums {
+                if e.def == fen.def { has_fen = true; break }
+            }
+            if !has_fen {
+                m.enums.push(fen.clone())
+                m.enum_order.push(fen.def)
+            }
+            if fen.def >= next_def { next_def = fen.def + 1u32 }
+        }
+        for _ in 0u64..next_def.to_u64() {
+            m.refs.push(compiler.BirRef.Layout { id: compiler.LayoutHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 } })
+        }
+        // Target-gated SIMD/crypto fast-paths are unreachable on MIPS32 (`CpuHas` == 0);
+        // emit a minimal trap stub instead of laying out dead SIMD vector registers.
+        let is_dead_simd = false
+        for blk in dec.function.blocks {
+            for inst in blk.insts {
+                match inst.op {
+                    compiler.BirOp.LaneSplat { .. } | compiler.BirOp.LaneBinary { .. }
+                    | compiler.BirOp.LaneGet { .. } | compiler.BirOp.LaneOp { .. }
+                    | compiler.BirOp.CryptoSha256Blocks { .. } | compiler.BirOp.Crc32Ieee { .. }
+                    | compiler.BirOp.CryptoAesCtrXor { .. } | compiler.BirOp.CryptoGhashBlocks { .. }
+                    | compiler.BirOp.CryptoSha512Blocks { .. } | compiler.BirOp.CryptoSha1Blocks { .. } => {
+                        is_dead_simd = true
+                        break
+                    }
+                    _ => ()
+                }
+            }
+            if is_dead_simd { break }
+        }
+        if is_dead_simd {
+            compiler.mips_define_sym(mut a, sym.clone(), compiler.ObjSymKind.Global)
+            compiler.mips_break(mut a)
+            compiler.mips_jr(mut a, compiler.MipsReg.Ra)
+            continue
+        }
+        try {
+            compiler.lower_mips32_add_fn(mut a, m, dec.function, sym.clone(), fn_syms, c_syms, os_tag)?
+        } catch {
+            gap => {
+                let gkind: str = match gap {
+                    compiler.NativeGap.Layout(ty) => "Layout(ty=${ty})"
+                    compiler.NativeGap.Frame(_) => "Frame"
+                    compiler.NativeGap.Place(_) => "Place"
+                    compiler.NativeGap.Call(_) => "Call"
+                    compiler.NativeGap.Inst(_) => "Inst"
+                    compiler.NativeGap.Op(_) => "Op"
+                    compiler.NativeGap.Target(_) => "Target/UnsupportedBirOp"
+                    _ => "Other"
+                }
+                let ops_str = ""
+                for blk in dec.function.blocks {
+                    for inst in blk.insts {
+                        ops_str = "${ops_str} ${inst.op.variant_name()}"
+                    }
+                }
+                fail EmitFault.BodyGap {
+                    item: sym.clone(),
+                    reason: "mips32 native backend: ${gkind} in ${sym} (ops:${ops_str}); use --backend=llvm",
+                }
+            }
+        }
+    }
+
+    // 4. For standalone PSP targets (not C-harness `@export("blood_test_main")` objects),
+    // emit `blood_psp_entry` calling `entry_unit` (if Main entry and not already defined),
+    // collect `@import_stub("Lib", 0xNID)` declarations, and emit PRX metadata directly in ELF32.
+    let has_test_harness_export = false
+    let has_psp_entry = false
+    for ui in 0u64..decoded.len() {
+        if decoded[ui].function.export_name is Option.Some(en) {
+            if en == "blood_test_main" { has_test_harness_export = true }
+            if en == "blood_psp_entry" { has_psp_entry = true }
+        }
+    }
+    if prof.is_psp() && !has_test_harness_export && !has_psp_entry {
+        if entry_unit_opt is Option.Some(eu) && eu < unit_syms.len() {
+            // Emit O32 `blood_psp_entry() -> i32` thunk invoking `unit_syms[eu]` and returning 0.
+            // Reserve a 288-byte frame (8B aligned): 16B O32 arg home + 264B sret scratch + $fp/$ra.
+            compiler.mips_define_sym(mut a, "blood_psp_entry", compiler.ObjSymKind.Global)
+            compiler.mips_addiu(mut a, compiler.MipsReg.Sp, compiler.MipsReg.Sp, -288i16)
+            compiler.mips_sw(mut a, compiler.MipsReg.Ra, 284i16, compiler.MipsReg.Sp)
+            compiler.mips_sw(mut a, compiler.MipsReg.Fp, 280i16, compiler.MipsReg.Sp)
+            compiler.mips_move(mut a, compiler.MipsReg.Fp, compiler.MipsReg.Sp)
+            compiler.mips_addiu(mut a, compiler.MipsReg.A0, compiler.MipsReg.Fp, 16i16)
+            compiler.mips_jal_sym(mut a, unit_syms[eu].clone())
+            compiler.mips_move(mut a, compiler.MipsReg.V0, compiler.MipsReg.Zero)
+            compiler.mips_lw(mut a, compiler.MipsReg.Fp, 280i16, compiler.MipsReg.Sp)
+            compiler.mips_lw(mut a, compiler.MipsReg.Ra, 284i16, compiler.MipsReg.Sp)
+            compiler.mips_addiu(mut a, compiler.MipsReg.Sp, compiler.MipsReg.Sp, 288i16)
+            compiler.mips_jr(mut a, compiler.MipsReg.Ra)
+        }
+    }
+    if prof.is_psp() && !has_test_harness_export {
+        let psp_imports: Vec<compiler.PspImportStub> = []
+        for ui in 0u64..decoded.len() {
+            if !active[ui] { continue }
+            for blk in decoded[ui].function.blocks {
+                for inst in blk.insts {
+                    if inst.op is compiler.BirOp.CCall { sig, args, .. } {
+                        if blood.ffi_import_stub_parse(sig.symbol) is Option.Some(spec) {
+                            psp_imports.push(compiler.PspImportStub {
+                                lib: spec.lib, nid: spec.nid, symbol: spec.symbol, argc: args.len().to_u8(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        let prx = try {
+            compiler.psp_build_native_prx_sections("BLOOD_APP", prof.psp_mod_attribute(), psp_imports)?
+        } catch {
+            compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "psp_prx", reason }
+        }
+        extra_sections.append_move(prx.sections)
+        extra_syms.append_move(prx.symbols)
+        extra_relocs.append_move(prx.relocs)
+    }
+
+    try {
+        let img = compiler.mips32_finish(mut a)?
+        // Provide zero-initialized `.bss` storage for runtime singleton cells if referenced.
+        let need_rt_root = false
+        let need_rt_tls = false
+        for r in img.relocs {
+            if r.symbol == "__blood_rt_root" { need_rt_root = true }
+            if r.symbol == "__blood_rt_tls" { need_rt_tls = true }
+        }
+        if need_rt_root || need_rt_tls {
+            let bss_size: u32 = 0u32
+            if need_rt_root {
+                extra_syms.push(compiler.Elf32ExtraSym {
+                    name: "__blood_rt_root", section_name: ".bss", at: bss_size, size: 4096u32,
+                    is_global: true, is_func: false,
+                })
+                bss_size += 4096u32
+            }
+            if need_rt_tls {
+                extra_syms.push(compiler.Elf32ExtraSym {
+                    name: "__blood_rt_tls", section_name: ".bss", at: bss_size, size: 4096u32,
+                    is_global: true, is_func: false,
+                })
+                bss_size += 4096u32
+            }
+            extra_sections.push(compiler.Elf32ExtraSection {
+                name: ".bss",
+                sh_type: compiler.ELF32_SHT_NOBITS,
+                sh_flags: compiler.ELF32_SHF_ALLOC | compiler.ELF32_SHF_WRITE,
+                sh_addralign: 64u32,
+                data: [],
+                nobits_size: bss_size,
+            })
+        }
+        compiler.elf32_mips_object_ex(img, prof.mips_features().elf_flags, extra_sections, extra_syms, extra_relocs)?
+    } catch {
+        _ => fail EmitFault.BodyGap {
+            item: "mips32_object",
+            reason: "mips32 native backend failed to finalize ELF32 object",
+        }
+    }
+}

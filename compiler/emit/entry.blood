@@ -407,6 +407,106 @@ priv fn emit_library_metadata_mode(target_triple: str, target: compiler.LlvmTarg
     }
 }
 
+/// Compute the 32-bit O32 argument word count of an `extern service` op (used to decide when an
+/// O32-stack -> PSP kernel EABI32 `$t0..$t3` bridge is needed for > 4 words).
+priv fn emit_psp_op_argc(sig: blood.Sig, op: blood.SigOp) -> u8 {
+    let words: u64 = 0u64
+    for i in 0u64..op.params.len() {
+        let is_ptr = i < 64u64 && ((op.ptr_params & (1u64 << i)) != 0u64)
+        if is_ptr {
+            words = words + 1u64
+            continue
+        }
+        let tid = op.params[i].ty.index()
+        if tid >= sig.types.nodes.len() {
+            words = words + 1u64
+            continue
+        }
+        match sig.types.nodes[tid] {
+            .Unit | .Never => ()
+            .Int { bits: 64u8, .. } | .Float { bits: 64u8 } => {
+                if (words & 1u64) != 0u64 { words = words + 1u64 }
+                words = words + 2u64
+            }
+            .Slice { .. } | .Str => { words = words + 2u64 }
+            _ => { words = words + 1u64 }
+        }
+    }
+    if words > 255u64 { 255u8 } else { words.to_u8() }
+}
+
+/// Compute the 32-bit O32 argument word count of a BIR `CSignature`.
+priv fn emit_psp_csig_argc(sig: compiler.CSignature) -> u8 {
+    let words: u64 = 0u64
+    for p in sig.params {
+        match p {
+            .Int { scalar } => match scalar {
+                .I64 | .U64 => { if (words & 1u64) != 0u64 { words = words + 1u64 }; words = words + 2u64 }
+                _ => { words = words + 1u64 }
+            }
+            .Float { scalar } => match scalar {
+                .F64 => { if (words & 1u64) != 0u64 { words = words + 1u64 }; words = words + 2u64 }
+                _ => { words = words + 1u64 }
+            }
+            .Slice { .. } => { words = words + 2u64 }
+            _ => { words = words + 1u64 }
+        }
+    }
+    if words > 255u64 { 255u8 } else { words.to_u8() }
+}
+
+/// Collect all declarative `@import_stub("LibName", 0xNID)` extern bindings from both workspace
+/// `prog.sigs` and all reachable `prog.units` (including pre-sealed `std` units).
+pub fn emit_collect_psp_imports(prog: blood.query.ClosedBundle) -> Vec<compiler.PspImportStub> {
+    let out: Vec<compiler.PspImportStub> = []
+    for sig in prog.sigs.sig_table().view_of() {
+        match sig.node {
+            .Service { ops, foreign } => if foreign {
+                for op in ops {
+                    if op.symbol is .Some(sym) && blood.ffi_binding(sym) is blood.FfiBinding.ImportStub {
+                        if blood.ffi_import_stub_parse(sym) is .Some(spec) {
+                            out.push(compiler.PspImportStub {
+                                lib: spec.lib,
+                                nid: spec.nid,
+                                symbol: spec.symbol,
+                                argc: emit_psp_op_argc(sig, op),
+                            })
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    for cu in prog.units {
+        let decoded = try {
+            let (f, _) = emit_decode_unit_body_only(cu.unit)?
+            Option.Some(f)
+        } catch {
+            err => { let _ = err; Option<compiler.BirFunction>.None }
+        }
+        if decoded is Option.Some(f) {
+            for b in f.blocks {
+                for inst in b.insts {
+                    if inst.op is compiler.BirOp.CCall { sig, .. } {
+                        if blood.ffi_binding(sig.symbol) is blood.FfiBinding.ImportStub {
+                            if blood.ffi_import_stub_parse(sig.symbol) is .Some(spec) {
+                                out.push(compiler.PspImportStub {
+                                    lib: spec.lib,
+                                    nid: spec.nid,
+                                    symbol: spec.symbol,
+                                    argc: emit_psp_csig_argc(sig),
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `entry.ll` for both programs (infallible and fallible `main`) and test batches through the
 /// one direct `EntryIrSpec` path, using `labels` (`emit_program_label_map`). `main` itself is
 /// emitted and cached as a regular function unit.
@@ -482,6 +582,11 @@ priv fn emit_entry_unit_labeled(prog: blood.query.ClosedBundle, const_by_hash: M
             }
         }
     }
+    let psp_imports: Vec<compiler.PspImportStub> = if compiler.target_profile(target).is_psp() {
+        emit_collect_psp_imports(prog)
+    } else {
+        []
+    }
     let emitted = try {
         compiler.unit_entry_ir_tracked(compiler.EntryIrSpec {
             target: prog.target.clone(), rt_decls: inp.rt_table.clone(),
@@ -490,7 +595,7 @@ priv fn emit_entry_unit_labeled(prog: blood.query.ClosedBundle, const_by_hash: M
             buf_flush_sym: flush, const_trap: emit_const_trap(prog.const_trap), blames, kind, arena_sym, arena_pre_adopt: inp.flags.arena_pre_adopt,
             apple_objc: inp.apple_objc, rt_mode: prog.rt_mode,
             target_attrs: emit_target_cpu_attrs(inp.cfg.cc), cold_syms, strip_blame: inp.omit_blames,
-            prop_rt,
+            prop_rt, psp_imports,
         })?
     } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "entry", reason }

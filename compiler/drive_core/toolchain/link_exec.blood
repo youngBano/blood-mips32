@@ -381,7 +381,7 @@ fn direct_link_command(
                 Option.None => Option.None,
             }
         }
-        compiler.ObjFormat.Wasm => .None
+        compiler.ObjFormat.Wasm | compiler.ObjFormat.Elf32Mips => .None
     }
 }
 
@@ -474,6 +474,18 @@ pub fn stderr_has_stack_frame_overflow(stderr: str) -> bool {
 /// `out_path` is a diagnostic label for the final publish path; the linker writes to a staged
 /// scratch file cleaned up by `link_scratch_lease_cleanup` on failure, so `out_path` is never
 /// unlinked here. Attaches [[cc_scrubbed_env]] when `cmd.env` is `.None`.
+/// Merge one or more MIPS32 ELF32 `.o` files into a single relocatable `.o` via `ld.lld -r`.
+pub fn link_psp_merge_relocatable(target: Target, cc_path: str, objects: Vec<str>, out_path: str) needs { std.os.Libc } fails { LinkFault } {
+    let lld = link_psp_lld_program(cc_path)
+    if lld == "" { fail psp_missing_lld_refusal(out_path) }
+    let args: Vec<str> = ["-r", "-m", "elf32ltsmip"]
+    for o in objects { args.push(o.clone()) }
+    args.push("-o")
+    args.push(out_path.clone())
+    let cmd = link_cc_command(lld, args, false)
+    run_link_command(cmd, target, out_path)?
+}
+
 fn run_link_command(cmd: std.sys.Command, target: Target, out_path: str) needs { std.os.Libc } fails { LinkFault } {
     if cmd.env is .None {
         let scrubbed = std.sys.Command { env: .Some(cc_scrubbed_env()), ..cmd.clone() }
@@ -838,13 +850,16 @@ priv fn link_objects_staged(
     let target = plan.target
     let fmt = target.obj_format()
     let wasm = fmt is compiler.ObjFormat.Wasm
+    let psp = target.is_psp()
     let apple = fmt is compiler.ObjFormat.MachO
-    let elf = fmt is compiler.ObjFormat.Elf
+    let elf = fmt is compiler.ObjFormat.Elf && !psp
     let cc_prog = if wasm {
         match plan.knobs.probed_lld {
             .Some(.At { path }) if path != "" => path.clone()
             _ => link_wasm_ld_program()
         }
+    } else if psp {
+        link_psp_lld_program(resolved_cc)
     } else {
         link_cc_program(plan.kind, target, resolved_cc, plan.knobs.lto)
     }
@@ -1023,7 +1038,7 @@ priv fn link_objects_staged(
             // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT,
             // Android NDK's, a vendor-triple link, or a `compiler-rt` link (skipping a wasted
             // `clang -###` and `elf-lld.v2-<canon>.cache` write before driver fallback).
-            let can_direct_cmd = !wasm && is_clang && musl.len() == 0
+            let can_direct_cmd = !wasm && !psp && is_clang && musl.len() == 0
                 && !target.is_android() && !elf_has_linker_override && !elf_rt_or_vendor
             let direct: Option<(std.sys.Command, bool)> = if can_direct_cmd {
                 let paths = DirectLinkPaths { rsp: scratch.rsp.clone(), ver_path: scratch.ver.clone(), link_out: link_out.clone(), cc_prog: cc_prog.clone() }
@@ -1036,6 +1051,10 @@ priv fn link_objects_staged(
                         android_ndk_sysroot_for(cc_prog)
                     } else { Option.None }
                     let argv = if wasm { link_wasm_argv(linked, eff_inputs, scratch.rsp, link_out) }
+                        else if psp {
+                            let ld_script = psp_write_prx_ld(scratch_dir)?
+                            link_psp_lld_argv(linked, eff_inputs, scratch.rsp, link_out, ld_script, psp_rt_archive_path())
+                        }
                         else { link_argv_with_android_sysroot(linked, eff_inputs, scratch.rsp, link_out, lld, linked.knobs, scratch.ver, android_sysroot) }
                     if elf && is_clang && driver_triple != target.triple() {
                         link_argv_replace_target(

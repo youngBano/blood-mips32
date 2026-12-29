@@ -92,8 +92,8 @@ pub const VERB_SPECS: [VerbSpec; 18] = [
     VerbSpec { kind: CommandVerb.Lint, verb: "lint", args_help: "[--fix [--dry-run]] [--dead [--entry NAME]...] [NAME|FILE...]", flags: "--fix --dry-run --dead --entry=+", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
     VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace TEST|TOKEN] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N] [--offline]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes= --offline", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Bench, verb: "bench", args_help: "[-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--compare REF] [--save PATH|NAME] [--sums TSV] [--twin NAME] [FILE|DIR|NAME...]", flags: "-k= --samples= --warmup-ms= --min-ms= --hw --save= --compare= --sums= --twin=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
-    VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] [--all] | --expanded] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
-    VerbSpec { kind: .Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir | --export-rt] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE] [--wasm-stack-size BYTES] [--offline]", flags: "--dev --release --emit= --export-rt --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target= --wasm-stack-size= --offline", hidden_flags: "--strip-blame --no-fallback --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: .SyncWorkspace, stage: .Emit, identity: true },
+    VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] | --expanded] [--all] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
+    VerbSpec { kind: .Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir|obj | --export-rt] [--backend native|llvm] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE] [--wasm-stack-size BYTES] [--offline]", flags: "--dev --release --emit= --backend= --export-rt --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target= --wasm-stack-size= --offline", hidden_flags: "--strip-blame --no-fallback --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: .SyncWorkspace, stage: .Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [--offline] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target= --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
@@ -156,7 +156,7 @@ pub enum Command {
     Bench { req: BenchRequest }
     /// `mode` selects full source, one-line signature headers (`--sig`), or `@derive` expansions (`--expanded`).
     Show { names: Vec<str>, mode: ShowMode = ShowMode.Full, all: bool = false, kind: CallersKind = CallersKind.All }
-    Build { entry: str, out: str, target: str = "", dev: bool = false, symbols: bool = false, strip_blame: bool = false, no_fallback: bool = false, kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable, state_type: Option<str> = Option.None, emit_header: Option<str> = Option.None, emit_ir: bool = false, rt_prefix: str = "", sanitizer: compiler.Sanitizer = compiler.Sanitizer.None, lto: Option<blood.drive_core.LtoMode> = Option.None, pgo: Option<blood.drive_core.PgoMode> = Option.None, opt: Option<blood.drive_core.OptLevel> = Option.None, wasm_stack_size: Option<u32> = Option.None }
+    Build { entry: str, out: str, target: str = "", dev: bool = false, symbols: bool = false, strip_blame: bool = false, no_fallback: bool = false, kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable, state_type: Option<str> = Option.None, emit_header: Option<str> = Option.None, emit_ir: bool = false, emit_obj: bool = false, backend: str = "", rt_prefix: str = "", sanitizer: compiler.Sanitizer = compiler.Sanitizer.None, lto: Option<blood.drive_core.LtoMode> = Option.None, pgo: Option<blood.drive_core.PgoMode> = Option.None, opt: Option<blood.drive_core.OptLevel> = Option.None, wasm_stack_size: Option<u32> = Option.None }
     Run { target_entry: str = "", dev: bool = true, symbols: bool = false, target: str = "", args: Vec<str> = [] }
     Profile { req: ProfileRequest }
     Pkg { req: PkgRequest, offline: bool = false }
@@ -625,8 +625,9 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                     if has_staticlib { mode_flags.push("--staticlib") }
                     if mode_flags.len() > 1u64 { fail CliError.UnknownFlag { flag: std.text.join(mode_flags, " with ") } }
                     let emit_val_ir = false
+                    let emit_obj = false
                     if split.values.lookup("--emit") is Option.Some(emit_kind) {
-                        if mode_flags.len() > 0u64 {
+                        if mode_flags.len() > 0u64 && emit_kind != "obj" {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit", want: "--emit cannot combine with ${std.text.join(mode_flags, ", ")}", refusal: true }
                         }
                         if emit_kind == "dylib" {
@@ -637,12 +638,18 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                             has_staticlib = true
                         } else if emit_kind == "ir" {
                             emit_val_ir = true
+                        } else if emit_kind == "obj" {
+                            emit_obj = true
                         } else if emit_kind != "exe" {
-                            fail CliError.BadOperand { verb: verb.clone(), arg: emit_kind, want: "exe, dylib, cdylib, staticlib or ir" }
+                            fail CliError.BadOperand { verb: verb.clone(), arg: emit_kind, want: "exe, dylib, cdylib, staticlib, ir or obj" }
                         }
                         if emit_val_ir && split.switches.contains("--emit-ir") {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit", want: "--emit=ir cannot combine with --emit-ir", refusal: true }
                         }
+                    }
+                    let backend: str = split.values.lookup("--backend") ?? ""
+                    if backend != "" && backend != "native" && backend != "llvm" {
+                        fail CliError.BadOperand { verb: verb.clone(), arg: backend, want: "native or llvm" }
                     }
                     if has_staticlib && pgo is Option.Some(pm) && pm is blood.drive_core.PgoMode.Generate { .. } {
                         fail CliError.BadOperand { verb: verb.clone(), arg: "--pgo", want: "--pgo generate cannot combine with --staticlib (archives have no link step for the profiling runtime); use --pgo use=PATH with a profile collected from an executable or cdylib", refusal: true }
@@ -746,7 +753,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         .None => .None
                     }
                     let link_kind = if has_staticlib { blood.drive_core.LinkKind.StaticLib } else if has_cdylib { blood.drive_core.LinkKind.CDylib } else if has_dylib { blood.drive_core.LinkKind.Dylib } else if has_export_rt { blood.drive_core.LinkKind.HostExport } else { blood.drive_core.LinkKind.Executable }
-                    Command.Build { entry, out, target, dev: dev_mode, symbols, strip_blame, no_fallback, kind: link_kind, state_type: split.values.lookup("--state-type"), emit_header, emit_ir, rt_prefix: blood.drive_core.rt_prefix_effective(rt_prefix), sanitizer, lto, pgo, opt, wasm_stack_size }
+                    Command.Build { entry, out, target, dev: dev_mode, symbols, strip_blame, no_fallback, kind: link_kind, state_type: split.values.lookup("--state-type"), emit_header, emit_ir, emit_obj, backend, rt_prefix: blood.drive_core.rt_prefix_effective(rt_prefix), sanitizer, lto, pgo, opt, wasm_stack_size }
                 }
             }
         }

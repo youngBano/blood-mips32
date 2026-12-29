@@ -1,0 +1,78 @@
+/// Bare-metal Sony PSP (`mipsel-sony-psp` / `psp`) `ld.lld` linker driver.
+///
+/// Layer 1 (core `blood`) scope stops cleanly at relocatable `.o` and `ld.lld -q -T psp_prx.ld`
+/// `.elf` output (zero `psp-gcc`, zero `libc.a`, zero `libpsp*.a`). Post-link PRX and
+/// `EBOOT.PBP` packaging lives in Layer 2 (`blood-psp/tools/psp-pack`).
+namespace blood.drive_core;
+
+/// Embedded minimal relocatable Sony PSP PRX linker script (mirrors `psp_prx.ld`).
+pub const PSP_PRX_LD_SCRIPT: str = "OUTPUT_FORMAT(\"elf32-tradlittlemips\")\nOUTPUT_ARCH(mips)\nENTRY(module_start)\nSECTIONS\n{\n    . = 0x0;\n    .text : ALIGN(4) { *(.text .text.*) }\n    .sceStub.text : ALIGN(4) { KEEP(*(.sceStub.text .sceStub.text.*)) }\n    .lib.ent.top : ALIGN(4) { __lib_ent_top = .; KEEP(*(.lib.ent.top)) }\n    .lib.ent : ALIGN(4) { KEEP(*(.lib.ent)) }\n    .lib.ent.btm : ALIGN(4) { KEEP(*(.lib.ent.btm)) __lib_ent_bottom = .; }\n    .lib.stub.top : ALIGN(4) { __lib_stub_top = .; KEEP(*(.lib.stub.top)) }\n    .lib.stub : ALIGN(4) { KEEP(*(.lib.stub)) }\n    .lib.stub.btm : ALIGN(4) { KEEP(*(.lib.stub.btm)) __lib_stub_bottom = .; }\n    .rodata.sceModuleInfo : ALIGN(4) { KEEP(*(.rodata.sceModuleInfo)) }\n    .rodata.sceResident : ALIGN(4) { KEEP(*(.rodata.sceResident .rodata.sceResident.*)) }\n    .rodata.sceNid : ALIGN(4) { KEEP(*(.rodata.sceNid .rodata.sceNid.*)) }\n    .rodata : ALIGN(16) { *(.rodata .rodata.*) }\n    .data : ALIGN(16) { *(.data .data.*) }\n    .bss : ALIGN(16) { *(.bss .bss.*) *(COMMON) }\n    PROVIDE(_gp = 0);\n    PROVIDE(malloc = psp_bare_malloc);\n    PROVIDE(calloc = psp_bare_calloc);\n    PROVIDE(free = psp_bare_free);\n    PROVIDE(realloc = psp_bare_realloc);\n    PROVIDE(posix_memalign = psp_bare_posix_memalign);\n    PROVIDE(memset = psp_bare_memset);\n    PROVIDE(memcpy = psp_bare_memcpy);\n    PROVIDE(memmove = psp_bare_memmove);\n    PROVIDE(memcmp = psp_bare_memcmp);\n    PROVIDE(strlen = psp_bare_strlen);\n    PROVIDE(memchr = psp_bare_memchr);\n    PROVIDE(write = psp_bare_write);\n    PROVIDE(_exit = psp_bare__exit);\n    PROVIDE(__errno_location = psp_bare_errno_location);\n    PROVIDE(getenv = psp_bare_getenv);\n    PROVIDE(fflush = psp_bare_fflush);\n    PROVIDE(dup2 = psp_bare_dup2);\n    PROVIDE(printf = psp_bare_printf);\n    PROVIDE(dprintf = psp_bare_dprintf);\n    PROVIDE(snprintf = psp_bare_snprintf);\n    PROVIDE(putchar = psp_bare_putchar);\n    /DISCARD/ : { *(.MIPS.abiflags) *(.reginfo) *(.comment) *(.note*) *(.eh_frame*) *(.pdr) }\n}\n"
+
+/// Resolve `ld.lld` for bare-metal PSP linking:
+///   1. `BLOOD_LLD` env override if set
+///   2. Sibling `ld.lld` / `ld.lld.exe` next to `resolved_cc` if `resolved_cc` has a parent dir
+///   3. Bare `"ld.lld"` / `"ld.lld.exe"` on `PATH`
+pub fn link_psp_lld_program(resolved_cc: str) -> str needs { std.os.Libc } {
+    let ov = std.text.trim(env_text("BLOOD_LLD"))
+    if ov != "" { return ov }
+    let style = host_path_style()
+    let exe = if style is PathStyle.Windows { "ld.lld.exe" } else { "ld.lld" }
+    let cc_dir = path_parent_dir(resolved_cc)
+    if cc_dir != "" && cc_dir != "." {
+        let sib = join_root_rel_for(cc_dir, exe, style)
+        if link_path_exists(sib) { return sib }
+    }
+    exe
+}
+
+/// Actionable refusal diagnostic when `ld.lld` is unavailable for PSP linking.
+pub fn psp_missing_lld_refusal(out_path: str) -> LinkFault {
+    LinkFault.Cc {
+        at: "link ${out_path}",
+        exit: 1u32,
+        stderr: "ld.lld not found for target mipsel-sony-psp: install LLVM lld (set BLOOD_LLD or place ld.lld beside clang), or pass --emit=obj to emit object artifacts without linking",
+    }
+}
+
+/// Optional bare-metal PSP runtime object/archive (`BLOOD_PSP_RT_ARCHIVE` override).
+pub fn psp_rt_archive_path() -> str needs { std.os.Libc } {
+    std.text.trim(env_text("BLOOD_PSP_RT_ARCHIVE"))
+}
+
+/// Materialize `psp_prx.ld` inside `scratch_dir` and return its path.
+pub fn psp_write_prx_ld(scratch_dir: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let p = join_root_rel(scratch_dir, "psp_prx.ld")
+    write_rsp_exclusive(p, PSP_PRX_LD_SCRIPT)?
+    p
+}
+
+/// Every argument after `ld.lld` for a bare-metal Sony PSP PRX link (zero `psp-gcc`, zero `libc.a`):
+///   `ld.lld -m elf32ltsmip -q -T <psp_prx.ld> --entry=module_start --no-dynamic-linker -z norelro`
+pub fn link_psp_lld_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str, ld_script: str, rt_archive: str = "") -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("-m")
+    out.push("elf32ltsmip")
+    out.push("-q")
+    if ld_script != "" {
+        out.push("-T")
+        out.push(safe_arg_path(ld_script))
+    }
+    out.push("--entry=module_start")
+    out.push("--no-dynamic-linker")
+    out.push("-z")
+    out.push("norelro")
+    out.push("-o")
+    out.push(safe_arg_path(tmp))
+    out.push("@${rsp}")
+    let rt = std.text.trim(rt_archive)
+    if rt != "" {
+        out.push(safe_arg_path(rt))
+    }
+    for d in inputs.lib_dirs { out.push("-L${d}") }
+    for l in inputs.libs {
+        if link_optional_lib_name(l) is Option.None { out.push("-l${l}") }
+    }
+    for x in inputs.ld_flags { out.push(x.clone()) }
+    let _ = plan.kind
+    out
+}

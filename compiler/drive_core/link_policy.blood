@@ -131,16 +131,20 @@ pub fn link_target_flag(target: Target) -> str {
     match target.obj_format() {
         compiler.ObjFormat.MachO => "--target=${compiler.apple_link_triple(target.llvm_target())}"
         compiler.ObjFormat.Coff => "--target=${target.triple()}"
-        compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => ""
+        compiler.ObjFormat.Elf | compiler.ObjFormat.Elf32Mips | compiler.ObjFormat.Wasm => ""
     }
 }
 
 /// Effective `--target=...` flag rendered at the compiler/linker process boundary for `target`:
-/// Darwin's deployment pin on Mach-O, and `--target=<canonical triple>` on COFF, ELF and Wasm.
+/// Darwin's deployment pin on Mach-O, `--target=mipsel-unknown-none` for stock Clang on Sony PSP,
+/// and `--target=<canonical triple>` on COFF, ELF and Wasm.
 pub fn link_effective_target_flag(target: Target) -> str {
+    if target.is_psp() {
+        return "--target=mipsel-unknown-none"
+    }
     match target.obj_format() {
         compiler.ObjFormat.MachO => "--target=${compiler.apple_link_triple(target.llvm_target())}"
-        compiler.ObjFormat.Coff | compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => "--target=${target.triple()}"
+        compiler.ObjFormat.Coff | compiler.ObjFormat.Elf | compiler.ObjFormat.Elf32Mips | compiler.ObjFormat.Wasm => "--target=${target.triple()}"
     }
 }
 
@@ -259,7 +263,7 @@ pub fn lto_mode() -> LtoMode needs { std.os.Libc } { lto_mode_from(env_text("BLO
 /// and Windows `lld-link` keeps its existing non-LTO default, so neither is opted in here.
 pub fn lto_default_eligible(target: Target) -> bool {
     match target.obj_format() {
-        compiler.ObjFormat.Elf | compiler.ObjFormat.MachO => true
+        compiler.ObjFormat.Elf | compiler.ObjFormat.Elf32Mips | compiler.ObjFormat.MachO => true
         compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm => false
     }
 }
@@ -623,7 +627,7 @@ pub fn link_thinlto_cache_dir(plan: LinkPlan, lld: LinkLld, knobs: LinkKnobs) ->
 pub fn link_lto_flag(target: Target, purpose: EmitPurpose, lld: LinkLld, mode: LtoMode) -> Option<str> {
     if !(purpose is EmitPurpose.Release) { return Option<str>.None }
     match target.obj_format() {
-        compiler.ObjFormat.Wasm => Option<str>.None
+        compiler.ObjFormat.Wasm | compiler.ObjFormat.Elf32Mips => Option<str>.None
         compiler.ObjFormat.MachO | compiler.ObjFormat.Coff => lto_clang_flag(mode)
         compiler.ObjFormat.Elf => if !(lld is LinkLld.Absent) { lto_clang_flag(mode) } else { Option<str>.None }
     }
@@ -638,7 +642,7 @@ pub fn link_lto_cache_args(target: Target, cache_dir: str) -> Vec<str> {
         compiler.ObjFormat.Coff => ["-Xlinker", "/lldltocache:$cache_dir"]
         compiler.ObjFormat.MachO => ["-Xlinker", "-cache_path_lto", "-Xlinker", safe_arg_path(cache_dir)]
         compiler.ObjFormat.Elf => ["-Xlinker", "--thinlto-cache-dir=$cache_dir"]
-        compiler.ObjFormat.Wasm => []
+        compiler.ObjFormat.Wasm | compiler.ObjFormat.Elf32Mips => []
     }
 }
 
@@ -680,7 +684,7 @@ pub fn link_thinlto_tuning_args(target: Target, has_cache: bool, jobs: Option<u6
                 out.push("/lldltocachepolicy:$policy")
             }
             compiler.ObjFormat.Wasm => out.push("--thinlto-cache-policy=$policy")
-            compiler.ObjFormat.MachO => ()
+            compiler.ObjFormat.MachO | compiler.ObjFormat.Elf32Mips => ()
         }
     }
     if jobs is Option.Some(n) && n > 0u64 {
@@ -695,7 +699,7 @@ pub fn link_thinlto_tuning_args(target: Target, has_cache: bool, jobs: Option<u6
                 out.push("/opt:lldltojobs=$capped")
             }
             compiler.ObjFormat.Wasm => out.push("--thinlto-jobs=$capped")
-            compiler.ObjFormat.MachO => ()
+            compiler.ObjFormat.MachO | compiler.ObjFormat.Elf32Mips => ()
         }
     }
     out
@@ -1098,7 +1102,7 @@ priv fn link_lto_opt_args(target: Target, opt: Option<OptLevel>) -> Vec<str> {
     match target.obj_format() {
         .Elf | .MachO => ["-O$digit"]
         .Coff => ["-Xlinker", "/opt:lldlto=$digit"]
-        .Wasm => []
+        .Wasm | .Elf32Mips => []
     }
 }
 
@@ -1612,7 +1616,7 @@ pub fn rt_prefix_link_args(target: Target, pfx: str) -> Vec<str> {
             compiler.ObjFormat.Elf => out.push("-Wl,--defsym=${new}=${old}")
             compiler.ObjFormat.MachO => out.push("-Wl,-alias,_${old},_${new}")
             compiler.ObjFormat.Coff => { out.push("-Xlinker"); out.push("/EXPORT:${new}=${old}") }
-            compiler.ObjFormat.Wasm => ()
+            compiler.ObjFormat.Wasm | compiler.ObjFormat.Elf32Mips => ()
         }
     }
     out
@@ -1796,7 +1800,7 @@ priv fn link_platform_args(target: Target, kind: LinkKind, purpose: EmitPurpose,
             }
             return out
         }
-        compiler.ObjFormat.Wasm => out
+        compiler.ObjFormat.Wasm | compiler.ObjFormat.Elf32Mips => out
     }
 }
 
@@ -2105,7 +2109,7 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
         LinkKind.HostExport => match fmt {
             compiler.ObjFormat.MachO => out.push("-Wl,-export_dynamic")
             compiler.ObjFormat.Elf => out.push("-Wl,--export-dynamic")
-            compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm => ()
+            compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm | compiler.ObjFormat.Elf32Mips => ()
         }
         LinkKind.Dylib => match fmt {
             compiler.ObjFormat.MachO => {
@@ -2119,7 +2123,7 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
                 out.push("-Xlinker")
                 out.push("/IMPLIB:${windows_implib_path(plan.out_path, tmp)}")
             }
-            compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => out.push("-shared")
+            compiler.ObjFormat.Elf | compiler.ObjFormat.Elf32Mips | compiler.ObjFormat.Wasm => out.push("-shared")
         }
         LinkKind.CDylib => match fmt {
             compiler.ObjFormat.MachO => {
@@ -2140,7 +2144,7 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
                 out.push("-Xlinker")
                 out.push("/IMPLIB:${windows_implib_path(plan.out_path, tmp)}")
             }
-            compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => {
+            compiler.ObjFormat.Elf | compiler.ObjFormat.Elf32Mips | compiler.ObjFormat.Wasm => {
                 out.push("-shared")
                 out.push("-Wl,--no-undefined")
                 out.push("-Wl,--exclude-libs,ALL")

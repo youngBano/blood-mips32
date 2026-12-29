@@ -843,7 +843,16 @@ priv fn qv2_binary_archived(
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
     }
-    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, emit_obj, backend, wasm_stack_size, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    if emit_obj && target.arch() is compiler.TargetArch.Mips32 && backend == "native" {
+        let obj_bytes = try { blood.emit.emit_mips32_native_object(prog, target.llvm_target())? } catch {
+            why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
+        }
+        try { std.sys.Fs.write(dest, obj_bytes)? } catch {
+            why => fail HostRefusal { text: "failed to write native MIPS32 object to $dest: $why" }
+        }
+        return
+    }
     let cc_path = try { blood.drive_core.cc_program_for_link(target, kind, sanitizer)? } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
     }
@@ -888,6 +897,18 @@ priv fn qv2_binary_archived(
     defer {
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
     }
+    if emit_obj && prog.entry is blood.query.BundleEntry.Main { entry_unit, .. } && entry_unit < prog.units.len() {
+        let cu = prog.units[entry_unit]
+        let is_export_entry = try {
+            let (f, _) = blood.emit.emit_decode_unit_body_only(cu.unit)?
+            f.export_name is Option.Some(en) && en != ""
+        } catch {
+            _ => false
+        }
+        if is_export_entry {
+            prog.entry_abi = compiler.EntryAbi.Library
+        }
+    }
     let (result, cc) = try {
         blood.emit.emit_with_sources_for_build_archived(
             move prog, purpose, kind, cc_path, dir, receipts, emitter, eff_host_cache,
@@ -904,6 +925,33 @@ priv fn qv2_binary_archived(
     if result.std_archive is Option.Some(ap) { link_objs.push(ap.clone()) }
     for obj in link_objs {
         if !blood.emit.obj_receipt_regular(obj) { fail HostRefusal { text: "object changed under the build: $obj" } }
+    }
+    if emit_obj {
+        if link_objs.len() == 0u64 {
+            fail HostRefusal { text: "no object files produced for --emit=obj" }
+        }
+        if link_objs.len() == 1u64 {
+            let bytes = try { std.sys.Fs.read(link_objs[0u64])? } catch {
+                why => fail HostRefusal { text: "failed to read object ${link_objs[0u64]}: $why" }
+            }
+            try { std.sys.Fs.write(dest, bytes)? } catch {
+                why => fail HostRefusal { text: "failed to write object to $dest: $why" }
+            }
+        } else if target.is_psp() {
+            try { blood.drive_core.link_psp_merge_relocatable(target, cc_path, link_objs, dest)? } catch {
+                blood.drive_core.LinkFault.Cc { stderr, .. } => fail HostRefusal { text: stderr }
+                _ => fail HostRefusal { text: "ld.lld -r failed for --emit=obj" }
+            }
+        } else {
+            let bytes = try { std.sys.Fs.read(link_objs[0u64])? } catch {
+                why => fail HostRefusal { text: "failed to read object ${link_objs[0u64]}: $why" }
+            }
+            try { std.sys.Fs.write(dest, bytes)? } catch {
+                why => fail HostRefusal { text: "failed to write object to $dest: $why" }
+            }
+        }
+        release_objs_read_lease_early(mut objs_lease)
+        return
     }
     // Emit one aggregated PGO staleness summary to stderr per build (including warm all-hit
     // builds and the stage-id object compile) strictly before linking; stdout stays untouched for
@@ -1485,9 +1533,27 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { out, dev, emit_ir, emit_obj, backend, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
+        // Direct non-LLVM native MIPS32 object emission: zero Clang/LLVM involvement.
+        if emit_obj && backend == "native" && compiler.target_from_triple(triple) is .Some(lt) && compiler.target_profile(lt).arch is compiler.TargetArch.Mips32 {
+            prefetched = Map.new()
+            blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            let prog = try { cs.closed_with_link(root.product, link)? } catch {
+                why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
+            }
+            blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
+            release_session_for_emit(mut cs, mut link)
+            blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let obj_bytes = try { blood.emit.emit_mips32_native_object(prog, lt)? } catch {
+                ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
+            }
+            try { std.sys.Fs.write(out, obj_bytes)? } catch {
+                why => fail HostRefusal { text: "failed to write native MIPS32 object to $out: $why" }
+            }
+            return .Built { text: "ok: built ${root.name} -> $out\n" }
+        }
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
         if emit_ir {
             prefetched = Map.new()

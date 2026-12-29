@@ -582,7 +582,7 @@ priv fn apple_macho_platform(os: compiler.TargetOsKind) -> Option<u32> {
         .WatchOsSimulator => .Some(9)
         .VisionOs => .Some(11)
         .VisionOsSimulator => .Some(12)
-        .Linux | .Windows | .Wasi | .Unknown | .Android => .None
+        .Linux | .Windows | .Wasi | .Unknown | .Android | .None | .PspUser | .PspKernel => .None
     }
 }
 
