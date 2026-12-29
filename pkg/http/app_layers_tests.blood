@@ -379,3 +379,50 @@ test "App.JsonErrors, App.Compress, App.DefaultHeader, and App.Cors compose clea
         assert dec.len() == repeated_text("hello blood http middleware! ", 64).len()
     }
 }
+
+test "App.Compress reuses scratch byte-identically across alternating codings and payloads" {
+    let expected_text = repeated_text("hello blood http middleware! ", 64)
+    let raw: [u8] = expected_text
+    let want_gz = std.compress.gzip.compress_level(raw, 6)
+    let want_df = std.compress.deflate.deflate_zlib_level(raw, 6)
+    let want_zs = std.compress.zstd.compress(raw)
+    provide {
+        LayersFixtureApp,
+        http.App.Compress(CompressConfig { min_bytes: 16, level: 6 }),
+        http.App.DefaultHeader("Content-Type", ""),
+        http.App.Cors(CorsConfig {
+            allow_origins: ["*"],
+            allow_methods: "GET, OPTIONS",
+            allow_headers: "Content-Type",
+            max_age_secs: .Some(600),
+        }),
+    } {
+        for _ in 0..3 {
+            let gz = call_req(TestReq.get("/text").header("Accept-Encoding", "gzip"))
+            assert gz.header("Content-Encoding") == .Some("gzip")
+            assert gz.body == want_gz
+            // Interleave an incompressible payload and alternate deflate/zstd to exercise scratch reset.
+            let inc = call_req(TestReq.get("/incompressible").header("Accept-Encoding", "gzip"))
+            assert inc.header("Content-Encoding") is .None && inc.body.len() == 64
+            let df = call_req(TestReq.get("/json").header("Accept-Encoding", "deflate"))
+            assert df.header("Content-Encoding") == .Some("deflate")
+            assert df.body == want_df
+            let zs = call_req(TestReq.get("/text").header("Accept-Encoding", "zstd"))
+            assert zs.header("Content-Encoding") == .Some("zstd")
+            assert zs.body == want_zs
+        }
+        // Empty DefaultHeader Content-Type is ignored (does not clear or replace default).
+        let dct = call_req(TestReq.get("/default-ct"))
+        assert dct.content_type() == .Some("text/plain; charset=utf-8")
+        // Wildcard CORS on empty-header non-OPTIONS response and OPTIONS preflight with max-age.
+        let wc = call_req(TestReq.get("/png").header("Origin", "https://any.example"))
+        assert wc.header("Access-Control-Allow-Origin") == .Some("*")
+        assert wc.header("Vary") is .None
+        let pre = call_req(TestReq.options("/png").header("Origin", "https://any.example"))
+        assert pre.status == 204
+        assert pre.header("Access-Control-Allow-Origin") == .Some("*")
+        assert pre.header("Access-Control-Allow-Methods") == .Some("GET, OPTIONS")
+        assert pre.header("Access-Control-Allow-Headers") == .Some("Content-Type")
+        assert pre.header("Access-Control-Max-Age") == .Some("600")
+    }
+}

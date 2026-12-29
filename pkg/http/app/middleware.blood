@@ -169,17 +169,6 @@ priv fn headers_has(headers: str, name: str) -> bool {
     }
 }
 
-priv fn mw_push_header(mut ans: Response, name: str, value: str) {
-    let prev: Response = std.mem.replace(mut ans, Response.empty(200))
-    ans = prev.with_added_header(name, value)
-}
-
-priv fn answer_header_if_absent(mut ans: Response, name: str, value: str) {
-    if !headers_has(ans.headers, name) {
-        mw_push_header(mut ans, name, value)
-    }
-}
-
 /// Handles a CORS preflight request (`OPTIONS` carrying an `Origin` header) by returning a
 /// `204 No Content` [[Response]] populated via [[apply_cors]].
 ///
@@ -207,8 +196,8 @@ pub fn cors_preflight(req: WireRequest, rx: [u8], config: CorsConfig) -> Option<
 ///   (when non-empty), `Access-Control-Allow-Headers` (when non-empty), and
 ///   `Access-Control-Max-Age` (when `Some`).
 /// - Skips headers already present on `ans` (case-insensitive) so calling `apply_cors` after
-///   [[cors_preflight]] is idempotent, and passes every header through [[Response.with_added_header]] to
-///   reject CR/LF or control-byte injection.
+///   [[cors_preflight]] is idempotent, and validates every caller-supplied value with
+///   [[http.field_value_end]] to reject CR/LF or control-byte injection.
 pub fn apply_cors(req: WireRequest, rx: [u8], mut ans: Response, config: CorsConfig) {
     let origin: Option<std.bytes.Span> = request_header_span(req, rx, "Origin")
     apply_cors_with_origin(req, origin, rx, mut ans, config)
@@ -240,30 +229,69 @@ pub fn At.apply_cors<R>(r: At<R>, mut response: Response, config: CorsConfig) {
 
 priv fn apply_cors_with_origin(req: WireRequest, origin: Option<std.bytes.Span>, rx: [u8], mut ans: Response, cfg: CorsConfig) {
     let (matched, has_explicit) = cors_eval_origin(origin, rx, cfg)
-    if !(matched is .Wildcard) && has_explicit {
-        response_vary(mut ans, "Origin")
+    let need_vary = !(matched is .Wildcard) && has_explicit
+    if matched is .Deny {
+        if need_vary { response_vary_known(mut ans, "Origin", "Vary: Origin\r\n") }
+        return
+    }
+    let is_options = req.head.method is Method.Options
+    let was_empty = ans.headers.len() == 0
+    if was_empty && !is_options && matched is .Wildcard {
+        ans.headers = "Access-Control-Allow-Origin: *\r\n"
+        return
+    }
+    // Pre-reserve once so reflected origins and OPTIONS preflights do not reallocate per header.
+    let est: u64 = if need_vary { 14 } else { 0 }
+    match matched {
+        .Deny => return,
+        .Wildcard => { est = est.saturating_add(32) }
+        .Reflect { index } => {
+            est = est.saturating_add(31).saturating_add(cfg.allow_origins[index].len())
+            if cfg.allow_credentials { est = est.saturating_add(40) }
+        }
+    }
+    if is_options {
+        if cfg.allow_methods.len() > 0 { est = est.saturating_add(32).saturating_add(cfg.allow_methods.len()) }
+        if cfg.allow_headers.len() > 0 { est = est.saturating_add(32).saturating_add(cfg.allow_headers.len()) }
+        if cfg.max_age_secs is .Some { est = est.saturating_add(46) }
+    }
+    if est > 23 || !was_empty {
+        response_reserve_headers(mut ans, est)
+    }
+    if need_vary {
+        if was_empty {
+            ans.headers.push("Vary: Origin\r\n")
+        } else {
+            response_vary_known(mut ans, "Origin", "Vary: Origin\r\n")
+        }
     }
     match matched {
         .Deny => return,
-        .Wildcard => answer_header_if_absent(mut ans, "Access-Control-Allow-Origin", "*"),
-        .Reflect { index } => {
-            answer_header_if_absent(mut ans, "Access-Control-Allow-Origin", cfg.allow_origins[index])
-            if cfg.allow_credentials {
-                answer_header_if_absent(mut ans, "Access-Control-Allow-Credentials", "true")
+        .Wildcard => {
+            if was_empty || !headers_has(ans.headers, "Access-Control-Allow-Origin") {
+                ans.headers.push("Access-Control-Allow-Origin: *\r\n")
             }
-        },
+        }
+        .Reflect { index } => {
+            if was_empty || !headers_has(ans.headers, "Access-Control-Allow-Origin") {
+                response_push_known_name(mut ans, "Access-Control-Allow-Origin", cfg.allow_origins[index])
+            }
+            if cfg.allow_credentials && (was_empty || !headers_has(ans.headers, "Access-Control-Allow-Credentials")) {
+                ans.headers.push("Access-Control-Allow-Credentials: true\r\n")
+            }
+        }
     }
-    if req.head.method is Method.Options {
-        if cfg.allow_methods.len() > 0 {
-            answer_header_if_absent(mut ans, "Access-Control-Allow-Methods", cfg.allow_methods)
+    if is_options {
+        if cfg.allow_methods.len() > 0 && (was_empty || !headers_has(ans.headers, "Access-Control-Allow-Methods")) {
+            response_push_known_name(mut ans, "Access-Control-Allow-Methods", cfg.allow_methods)
         }
-        if cfg.allow_headers.len() > 0 {
-            answer_header_if_absent(mut ans, "Access-Control-Allow-Headers", cfg.allow_headers)
+        if cfg.allow_headers.len() > 0 && (was_empty || !headers_has(ans.headers, "Access-Control-Allow-Headers")) {
+            response_push_known_name(mut ans, "Access-Control-Allow-Headers", cfg.allow_headers)
         }
-        if cfg.max_age_secs is .Some(secs) && !headers_has(ans.headers, "Access-Control-Max-Age") {
-            let text: str = ""
-            text.push_u64(secs)
-            mw_push_header(mut ans, "Access-Control-Max-Age", text)
+        if cfg.max_age_secs is .Some(secs) && (was_empty || !headers_has(ans.headers, "Access-Control-Max-Age")) {
+            ans.headers.push("Access-Control-Max-Age: ")
+            ans.headers.push_u64(secs)
+            ans.headers.push("\r\n")
         }
     }
 }

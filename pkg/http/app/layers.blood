@@ -31,7 +31,9 @@ pub struct CompressConfig {
     /// Minimum buffered body length in bytes required before attempting compression.
     pub min_bytes: u64 = 1024,
     /// Compression level (`0..=9`, clamped to `9`) for `gzip` and `deflate`; `zstd` uses
-    /// `std.compress.zstd.compress`'s default settings.
+    /// `std.compress.zstd.compress`'s default settings. Defaults to `6` (matching
+    /// `std.compress.gzip`, backward-DP parsing for smaller output); use `1` for fast
+    /// single-table hashing on throughput-sensitive dynamic responses.
     pub level: u8 = 6,
 }
 
@@ -63,37 +65,70 @@ priv fn strip_stale_repr_headers(move lines: str) -> str {
     strip_header_lines(move l2, "repr-digest")
 }
 
-priv fn app_apply_default_header(mut res: Response, name: str, value: str) {
-    if !valid_header_pair(name, value) { return }
+/// Pre-validated representation of an [[App.DefaultHeader]] entry built once at layer init so
+/// per-request dispatch skips token/field-value validation and 4-part formatting.
+priv enum PreparedDefaultHeader {
+    Ignore,
+    ContentType(str),
+    Line { name: str, line: str },
+}
+
+priv fn prepare_default_header(move name: str, move value: str) -> PreparedDefaultHeader {
+    if !valid_header_pair(name, value) { return .Ignore }
     if name.eq_ignore_ascii_case("content-type") {
-        // `write_response` drops raw `Content-Type` lines from `res.headers` and falls back to
-        // its default whenever `res.content_type` is empty or invalid.
-        let ct_len = res.content_type.len()
-        let ct_unset = ct_len == 0 || http.field_value_end(res.content_type, 0, ct_len) != ct_len
-        if ct_unset && needs_default_content_type(valid_status(res.status), res.body) {
-            response_header(mut res, name, value)
-        }
-        return
+        if value.len() == 0 { return .Ignore }
+        return .ContentType(move value)
     }
-    if forbidden_response_header(name, 0, name.len()) { return }
-    if !header_lines_contain(res.headers, name) {
-        response_header(mut res, name, value)
+    if forbidden_response_header(name, 0, name.len()) { return .Ignore }
+    let line = std.text.with_capacity(name.len() + value.len() + 4)
+    line.push(name)
+    line.push(": ")
+    line.push(value)
+    line.push("\r\n")
+    .Line { name: move name, line: move line }
+}
+
+@inline
+priv fn app_apply_default_header(mut res: Response, prepared: PreparedDefaultHeader) {
+    match prepared {
+        .Ignore => {}
+        .ContentType(value) => {
+            // `write_response` drops raw `Content-Type` lines from `res.headers` and falls back to
+            // its default whenever `res.content_type` is empty or invalid.
+            let ct_len = res.content_type.len()
+            let ct_unset = ct_len == 0 || http.field_value_end(res.content_type, 0, ct_len) != ct_len
+            if ct_unset && needs_default_content_type(valid_status(res.status), res.body) {
+                if res.headers.len() > 0 {
+                    let prev = std.mem.replace(mut res.headers, "")
+                    res.headers = strip_header_lines(move prev, "content-type")
+                }
+                res.content_type = value.clone()
+            }
+        }
+        .Line { name, line } => {
+            if res.headers.len() == 0 || !header_lines_contain(res.headers, name) {
+                response_push_valid_line(mut res, line)
+            }
+        }
     }
 }
 
 /// Sets `name: value` on every response that does not already carry `name` (ASCII
 /// case-insensitive), mirroring [[Client.DefaultHeader]].
 ///
-/// Invalid header names or values and framing/hop-by-hop headers (`Connection`, `Content-Length`,
-/// `Transfer-Encoding`, `Trailer`, `Upgrade`) are ignored. When `name` is `Content-Type`, it
-/// matches [[write_response]]'s authoritative rule: applied only when `res.content_type` is empty
-/// or invalid (ignoring raw `Content-Type` lines in `res.headers`, which serialization drops) on
+/// Validates and formats `name: value` once when the layer is provided; invalid header names or
+/// values and framing/hop-by-hop headers (`Connection`, `Content-Length`, `Transfer-Encoding`,
+/// `Trailer`, `Upgrade`) are ignored. When `name` is `Content-Type`, it matches
+/// [[write_response]]'s authoritative rule: applied only when `res.content_type` is empty or
+/// invalid (ignoring raw `Content-Type` lines in `res.headers`, which serialization drops) on
 /// non-`Body.Empty` responses with a representation status (including `Body.Text("")`,
 /// `Body.Bytes([])`, `Body.SizedEmpty`, and `Body.UnsizedEmpty`).
 pub layer http.App.DefaultHeader(move name: str, move value: str): App needs { App } {
+    let prepared: PreparedDefaultHeader = prepare_default_header(move name, move value)
+
     fn handle(mut req: Request) -> Response {
         let res = App.handle(mut req)
-        app_apply_default_header(mut res, name, value)
+        app_apply_default_header(mut res, prepared)
         res
     }
 
@@ -127,8 +162,10 @@ pub layer http.App.JsonErrors: App needs { App } {
         if unknown_head {
             out.body = Body.UnsizedEmpty
         }
-        let prev = std.mem.replace(mut out.headers, "")
-        out.headers = strip_header_lines(strip_stale_repr_headers(move prev), "etag")
+        if out.headers.len() > 0 {
+            let prev = std.mem.replace(mut out.headers, "")
+            out.headers = strip_header_lines(strip_stale_repr_headers(move prev), "etag")
+        }
         out
     }
 
@@ -352,9 +389,16 @@ priv const COMPRESSIBLE_APP_TYPES: [str; 11] = [
 /// Whether `content_type` represents a media type worth compressing. An empty `content_type` is
 /// treated as `text/plain` to match [[write_response]]'s default.
 priv fn is_compressible_media_type(content_type: str) -> bool {
+    let n = content_type.len()
+    if n == 0
+        || content_type == "text/plain"
+        || content_type == "application/json"
+        || content_type == "text/plain; charset=utf-8"
+    {
+        return true
+    }
+    if content_type == "application/octet-stream" { return false }
     let cb: [u8] = content_type
-    let n = cb.len()
-    if n == 0 { return true }
     if http.field_value_end(cb, 0, n) != n { return false }
     let semi = std.bytes.find_byte(cb, 0, n, ';')
     let m0: u64 = 0
@@ -389,7 +433,8 @@ priv fn is_compressible_media_type(content_type: str) -> bool {
 priv fn weaken_etag_header_lines(move lines: str) -> str {
     if !header_lines_contain(lines, "etag") { return lines }
     let len = lines.len()
-    let out = std.text.with_capacity(len + 2)
+    let need = len + 2
+    let out = std.text.with_capacity(if need > 23 && need < 192 { 192 } else { need })
     loop (at: u64 = 0) {
         if at >= len { break }
         let eol = http.line_end_of(lines, at, len)
@@ -432,15 +477,59 @@ priv fn scrub_encoded_headers(mut res: Response) {
     res.headers = weaken_etag_header_lines(strip_stale_repr_headers(move prev))
 }
 
-priv fn content_coding_name(coding: ContentCoding) -> str {
+/// Lazily grown, reusable per-layer encoder workspaces (zero heap bytes until the first response
+/// is actually compressed; mirrors [[Client.DecompressWith]]'s `Mutex`-held layer state).
+priv struct CompressState {
+    priv deflate: std.compress.deflate.CompressScratch,
+    priv zstd: std.compress.zstd.CompressScratch,
+}
+
+priv fn compress_state_new() -> std.sync.Mutex<CompressState> {
+    std.sync.Mutex.new(CompressState {
+        deflate: std.compress.deflate.CompressScratch.new(),
+        zstd: std.compress.zstd.CompressScratch.new(),
+    })
+}
+
+priv fn compress_state_close(move state: std.sync.Mutex<CompressState>) {
+    let _ = std.sync.Mutex.into_inner<CompressState>(move state)
+}
+
+@inline
+priv fn content_coding_line(coding: ContentCoding) -> str {
     match coding {
-        .Zstd => "zstd",
-        .Gzip => "gzip",
-        .Deflate => "deflate",
+        .Zstd => "Content-Encoding: zstd\r\n",
+        .Gzip => "Content-Encoding: gzip\r\n",
+        .Deflate => "Content-Encoding: deflate\r\n",
     }
 }
 
-priv fn encode_content_coding(coding: ContentCoding, raw: [u8], level: u8) -> Vec<u8> {
+priv fn encode_with_state(mut st: CompressState, coding: ContentCoding, raw: [u8], level: u8) -> Vec<u8> {
+    match coding {
+        .Zstd => std.compress.zstd.compress_with_scratch(raw, mut st.zstd),
+        .Gzip => {
+            let out: Vec<u8> = []
+            let _ = std.compress.gzip.compress_level_with_scratch_into(raw, level, mut st.deflate, mut out)
+            out
+        }
+        .Deflate => {
+            let out: Vec<u8> = []
+            let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw, level, mut st.deflate, mut out)
+            out
+        }
+    }
+}
+
+priv fn encode_content_coding(
+    scratch: view std.sync.Mutex<CompressState>,
+    coding: ContentCoding,
+    raw: [u8],
+    level: u8,
+) -> Vec<u8> {
+    // `try_with` never blocks if a layer is ever shared concurrently; falls back to one-shot.
+    if scratch.try_with({ mut st => encode_with_state(mut st, coding, raw, level) }) is .Some(out) {
+        return out
+    }
     match coding {
         .Zstd => std.compress.zstd.compress(raw),
         .Gzip => std.compress.gzip.compress_level(raw, level),
@@ -467,8 +556,8 @@ priv fn response_not_acceptable(status: u16, move res: Response) -> Response {
 /// Keeps a zero-byte eligible response's `ETag` and `Vary` aligned with a bodyless `304` (which
 /// cannot inspect the `200` body length) without encoding empty payloads or touching tagless ones.
 priv fn align_empty_etag(req: Request, mut res: Response, encodings: ContentEncodings) {
-    if !header_lines_contain(res.headers, "etag") { return }
-    response_vary(mut res, "Accept-Encoding")
+    if res.headers.len() == 0 || !header_lines_contain(res.headers, "etag") { return }
+    response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
     if negotiate_content_coding(req, encodings).coding is .Some {
         weaken_response_etag(mut res)
     }
@@ -488,7 +577,7 @@ priv fn app_compress_head_only(
     }
     // Leave non-HEAD head-only bodies untouched so serializers still fail closed with 500.
     if !(req.method() is .Head) { return res }
-    response_vary(mut res, "Accept-Encoding")
+    response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
     let choice = negotiate_content_coding(req, config.encodings)
     let .Some(coding) = choice.coding else {
         return if choice.identity_ok { res } else { response_not_acceptable(status, move res) }
@@ -503,19 +592,26 @@ priv fn app_compress_head_only(
     res.body = Body.UnsizedEmpty
     scrub_encoded_headers(mut res)
     if !choice.identity_ok {
-        response_header(mut res, "Content-Encoding", content_coding_name(coding))
+        response_push_valid_line(mut res, content_coding_line(coding))
     }
     res
 }
 
-priv fn app_compress_response(req: Request, move res: Response, config: CompressConfig) -> Response {
+priv fn app_compress_response(
+    scratch: view std.sync.Mutex<CompressState>,
+    req: Request,
+    move res: Response,
+    config: CompressConfig,
+) -> Response {
     if !decompress_has_any_encoding(config.encodings) { return res }
     let status = valid_status(res.status)
     let is_304 = status == 304
     if (!has_representation(status) && !is_304) || status == 206 { return res }
-    if header_lines_contain(res.headers, "content-encoding")
-        || header_lines_contain(res.headers, "content-range")
-        || cache_control_has_no_transform(res.headers)
+    let had_headers = res.headers.len() > 0
+    if had_headers
+        && (header_lines_contain(res.headers, "content-encoding")
+            || header_lines_contain(res.headers, "content-range")
+            || cache_control_has_no_transform(res.headers))
     {
         return res
     }
@@ -523,7 +619,7 @@ priv fn app_compress_response(req: Request, move res: Response, config: Compress
         // RFC 9110 §15.4.5: mirror the 200's Vary and ETag (always weakened whenever an enabled
         // coding is negotiated) and drop potentially stale digests without adding Content-Encoding.
         if is_ows_only(res.content_type) || is_compressible_media_type(res.content_type) {
-            response_vary(mut res, "Accept-Encoding")
+            response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
             if negotiate_content_coding(req, config.encodings).coding is .Some {
                 scrub_encoded_headers(mut res)
             }
@@ -547,7 +643,7 @@ priv fn app_compress_response(req: Request, move res: Response, config: Compress
     }
 
     // Eligible responses depend on Accept-Encoding (including below min_bytes when identity;q=0).
-    response_vary(mut res, "Accept-Encoding")
+    response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
     let choice = negotiate_content_coding(req, config.encodings)
     let .Some(coding) = choice.coding else {
         return if choice.identity_ok { res } else { response_not_acceptable(status, move res) }
@@ -555,23 +651,24 @@ priv fn app_compress_response(req: Request, move res: Response, config: Compress
     // Weaken strong ETags uniformly whenever an enabled coding is negotiated so 200, bodyless
     // HEAD, and 304 always emit the exact same validator (RFC 9110 §8.8.3.3, §15.4.5).
     if choice.identity_ok && raw_len < config.min_bytes {
-        weaken_response_etag(mut res)
+        if had_headers { weaken_response_etag(mut res) }
         return res
     }
-    let encoded = encode_content_coding(coding, res.body.as_bytes(), config.level)
+    let encoded = encode_content_coding(scratch, coding, res.body.as_bytes(), config.level)
     if choice.identity_ok && encoded.len() >= raw_len {
-        weaken_response_etag(mut res)
+        if had_headers { weaken_response_etag(mut res) }
         return res
     }
 
     res.body = Body.Bytes(move encoded)
-    scrub_encoded_headers(mut res)
-    response_header(mut res, "Content-Encoding", content_coding_name(coding))
+    if had_headers { scrub_encoded_headers(mut res) }
+    response_push_valid_line(mut res, content_coding_line(coding))
     res
 }
 
 /// Compresses eligible buffered [[Response]] bodies according to `Accept-Encoding` (RFC 9110
-/// §12.5.3), mirroring [[Client.Decompress]]. Treats `x-gzip` as equivalent to `gzip` during
+/// §12.5.3), mirroring [[Client.Decompress]] and reusing lazily grown per-layer `CompressScratch`
+/// workspaces across requests. Treats `x-gzip` as equivalent to `gzip` during
 /// negotiation (RFC 9110 §8.4.1.3) and always emits canonical `gzip`.
 ///
 /// Adds `Vary: Accept-Encoding` idempotently on eligible responses (including `304 Not Modified`
@@ -595,9 +692,12 @@ priv fn app_compress_response(req: Request, move res: Response, config: Compress
 /// `Body.UnsizedEmpty` responses that `GET` may compress switch to `Body.UnsizedEmpty` (omitting
 /// `Content-Length` per RFC 9110 §8.6).
 pub layer http.App.Compress(config: CompressConfig): App needs { App } {
+    let scratch: std.sync.Mutex<CompressState> = compress_state_new()
+    defer compress_state_close(move scratch)
+
     fn handle(mut req: Request) -> Response {
         let res = App.handle(mut req)
-        app_compress_response(req, move res, config)
+        app_compress_response(scratch, req, move res, config)
     }
 
     ..
