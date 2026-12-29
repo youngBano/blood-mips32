@@ -33,6 +33,7 @@ priv layer LayersFixtureApp: App {
         b.add(.Get, "/head-err", 20)?
         b.add(.Get, "/sized-zero", 21)?
         b.add(.Get, "/unterm", 22)?
+        b.add(.Get, "/bad-raw", 23)?
     }
 
     fn handle(mut req: Request) -> Response {
@@ -86,6 +87,12 @@ priv layer LayersFixtureApp: App {
             20 => Response { status: 404, content_type: "text/plain", headers: "", body: .SizedEmpty(99) },
             21 => Response { status: 200, content_type: "text/plain", headers: "ETag: \"z0\"\r\n", body: .SizedEmpty(0) },
             22 => Response { status: 200, content_type: "text/plain", headers: "Vary: Accept-Encoding\r\nX-Test: 1", body: .Text(move big) },
+            23 => Response {
+                status: 200,
+                content_type: "text/plain",
+                headers: "Vary: Accept-Encoding, bad\nvalue\r\nX-Frame-Options: SAMEORIGIN\nbad\r\nContent-Encoding: gzip\nbad\r\nCache-Control: no-transform, bad\nval\r\n",
+                body: .Text(move big),
+            },
             _ => Response { status: 200, content_type: "", headers: "", body: .Text("plain") },
         }
     }
@@ -479,4 +486,50 @@ test "appending headers drops an unterminated trailing raw line instead of splic
     let s6 = Response { status: 200, content_type: "text/plain", headers: "A: 1\r\nX-Bad: 1", body: .Empty }
         .with_headers(move hb2)
     assert s6.headers == "A: 1\r\nX-Ok: yes\r\n"
+}
+
+test "malformed raw header lines with bare CR/LF or NUL do not suppress valid headers on the wire" {
+    let expected = repeated_text("hello blood http middleware! ", 64)
+    provide {
+        LayersFixtureApp,
+        http.App.Compress(CompressConfig { min_bytes: 64 }),
+        http.App.DefaultHeader("X-Frame-Options", "DENY"),
+    } {
+        let r = call_req(TestReq.get("/bad-raw").header("Accept-Encoding", "gzip"))
+        assert r.status == 200
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert r.header("Vary") == .Some("Accept-Encoding")
+        assert r.header("X-Frame-Options") == .Some("DENY")
+        assert r.header("Cache-Control") is .None
+        let dec = decode_content("gzip", r.body.view_of(), 65_536)?
+        assert dec.len() == expected.len()
+    }
+
+    // Direct wire serialization: bare LF, bare CR, and NUL in raw `Vary` must not suppress `with_vary`.
+    let empty_date: [u8] = ""
+    for bad in [
+        "Vary: Accept-Encoding, bad\nvalue\r\n",
+        "Vary: Accept-Encoding, bad\rvalue\r\n",
+        "Vary: *\0\r\n",
+    ] {
+        let res = Response { status: 200, content_type: "text/plain", headers: bad.clone(), body: .Empty }
+            .with_vary("Accept-Encoding")
+        let tx = std.bytes.Bytes.new()
+        write_response(mut tx, res, empty_date, false, .Full)
+        let wire = std.text.from_utf8_lossy(tx.view_of())
+        assert wire.contains("Vary: Accept-Encoding\r\n")
+        assert !wire.contains("bad")
+    }
+
+    // Lookup skips malformed lines to find later valid ones; `with_header` and `with_vary("*")`
+    // still strip malformed raw lines matching the target name.
+    let r_none = Response { status: 200, content_type: "text/plain", headers: "X-A: 1\nbad\r\n", body: .Empty }
+    assert r_none.header("X-A") is .None
+    let r_next = Response { status: 200, content_type: "text/plain", headers: "X-A: 1\nbad\r\nX-A: ok\r\n", body: .Empty }
+    assert r_next.header("X-A") == .Some("ok")
+    let r_rep = r_none.with_header("X-A", "2")
+    assert r_rep.headers == "X-A: 2\r\n"
+    let r_star = Response { status: 200, content_type: "text/plain", headers: "Vary: Origin\nbad\r\n", body: .Empty }
+        .with_vary("*")
+    assert r_star.headers == "Vary: *\r\n"
 }

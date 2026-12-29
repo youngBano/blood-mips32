@@ -342,6 +342,7 @@ priv fn cache_control_has_no_transform(headers: str) -> bool {
         let colon = http.token_end(hb, pos, eol)
         if colon > pos && colon < eol && hb[colon] == ':'
             && std.bytes.eq_ignore_ascii_case(hb, pos, colon, "cache-control")
+            && scan_field_value_inner(hb, colon + 1, eol) == eol
         {
             let seg = colon + 1
             let in_quote = false

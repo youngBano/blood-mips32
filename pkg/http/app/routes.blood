@@ -108,8 +108,12 @@ priv fn valid_header_pair(name: str, value: str) -> bool {
 }
 
 /// OWS-trimmed value of the first CRLF-terminated header line in `lines` whose token name matches
-/// `name` ASCII case-insensitively, or `None`.
-priv fn header_lines_find(lines: str, name: str) -> Option<view str> from { lines } {
+/// `name` ASCII case-insensitively, or `None`. When `valid_only` is `true`, skips lines whose
+/// value contains bytes [[write_header_lines]] drops (bare CR/LF, NUL, DEL, or other non-HTAB
+/// control bytes).
+priv fn header_lines_find_raw(
+    lines: str, name: str, valid_only: bool,
+) -> Option<view str> from { lines } {
     let len: u64 = lines.len()
     let nlen: u64 = name.len()
     if nlen == 0 || len <= nlen { return Option<view str>.None }
@@ -120,7 +124,8 @@ priv fn header_lines_find(lines: str, name: str) -> Option<view str> from { line
         let colon: u64 = at.saturating_add(nlen)
         if colon < eol && lines.byte(colon) == 58
             && std.bytes.eq_ignore_ascii_case(lines, at, colon, name)
-            && http.token_end(lines, at, colon) == colon {
+            && http.token_end(lines, at, colon) == colon
+            && (!valid_only || scan_field_value_inner(lines, colon + 1, eol) == eol) {
             let v0: u64 = 0
             let v1: u64 = 0
             trim_ows(lines, colon + 1, eol, mut v0, mut v1)
@@ -130,7 +135,15 @@ priv fn header_lines_find(lines: str, name: str) -> Option<view str> from { line
     }
 }
 
-/// Whether any CRLF-terminated line in `lines` has a token name matching `name` ASCII case-insensitively.
+/// OWS-trimmed value of the first wire-valid CRLF-terminated header line in `lines` whose token
+/// name matches `name` ASCII case-insensitively, or `None` (matching [[write_header_lines]]).
+@inline
+priv fn header_lines_find(lines: str, name: str) -> Option<view str> from { lines } {
+    header_lines_find_raw(lines, name, true)
+}
+
+/// Whether any wire-valid CRLF-terminated line in `lines` has a token name matching `name` ASCII
+/// case-insensitively (matching [[write_header_lines]]).
 priv fn header_lines_contain(lines: str, name: str) -> bool {
     header_lines_find(lines, name) is .Some(_)
 }
@@ -138,7 +151,7 @@ priv fn header_lines_contain(lines: str, name: str) -> bool {
 /// Returns `lines` with every CRLF-terminated header matching `name` (ASCII case-insensitive)
 /// removed, paired with the count of removed lines.
 priv fn strip_header_lines_count(move lines: str, name: str) -> (str, u64) {
-    if lines.len() == 0 || !header_lines_contain(lines, name) { return (lines, 0) }
+    if lines.len() == 0 || header_lines_find_raw(lines, name, false) is .None { return (lines, 0) }
     let len: u64 = lines.len()
     let out: str = std.text.with_capacity(len)
     let removed: u64 = 0
@@ -440,8 +453,8 @@ pub fn Response.with_header(move r: Response, name: str, value: str) -> Response
     r
 }
 
-/// Whether any CRLF-terminated `Vary` line in `headers` already contains `token` (ASCII
-/// case-insensitive) or `*` (RFC 9110 §12.5.5).
+/// Whether any wire-valid CRLF-terminated `Vary` line in `headers` already contains `token` (ASCII
+/// case-insensitive) or `*` (RFC 9110 §12.5.5), ignoring lines [[write_header_lines]] drops.
 priv fn vary_has_token(headers: str, token: str) -> bool {
     let n: u64 = headers.len()
     loop (pos: u64 = 0) {
@@ -451,6 +464,7 @@ priv fn vary_has_token(headers: str, token: str) -> bool {
         let colon: u64 = pos + 4
         if eol - pos > 4 && headers.byte(colon) == 58
             && std.bytes.eq_ignore_ascii_case(headers, pos, colon, "vary")
+            && scan_field_value_inner(headers, colon + 1, eol) == eol
         {
             let found: bool = loop (at: u64 = colon + 1) {
                 if at >= eol { break false }
