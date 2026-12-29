@@ -1,0 +1,381 @@
+/// Tests for composable `http.App` middleware layers (`Cors`, `DefaultHeader`, `JsonErrors`,
+/// `Compress`).
+namespace http
+
+priv fn repeated_text(unit: str, count: u64) -> str {
+    let out = std.text.with_capacity(unit.len() * count)
+    for _ in 0..count { out.push(unit) }
+    out
+}
+
+priv layer LayersFixtureApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/text", 0)?
+        b.add(.Get, "/json", 1)?
+        b.add(.Get, "/small", 2)?
+        b.add(.Get, "/png", 3)?
+        b.add(.Get, "/sse", 4)?
+        b.add(.Get, "/notransform", 5)?
+        b.add(.Get, "/quoted-cc", 6)?
+        b.add(.Get, "/preencoded", 7)?
+        b.add(.Get, "/partial", 8)?
+        b.add(.Get, "/empty", 9)?
+        b.add(.Get, "/sized-empty", 10)?
+        b.add(.Get, "/incompressible", 11)?
+        b.add(.Get, "/problem", 12)?
+        b.add(.Get, "/weak-etag", 13)?
+        b.add(.Get, "/big-err", 14)?
+        b.add(.Get, "/default-ct", 15)?
+        b.add(.Get, "/not-modified", 16)?
+        b.add(.Get, "/not-modified-png", 17)?
+        b.add(.Get, "/raw-ct", 18)?
+        b.add(.Get, "/digest-err", 19)?
+        b.add(.Get, "/head-err", 20)?
+        b.add(.Get, "/sized-zero", 21)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        if unmatched_response(req) is .Some(res) { return res }
+        let big = repeated_text("hello blood http middleware! ", 64)
+        match req.route_id {
+            0 => Response.text(200, move big)
+                .with_header("ETag", "\"v1\"")
+                .with_header("Content-Digest", "sha-256=:aaa=:")
+                .with_header("Repr-Digest", "sha-256=:bbb=:"),
+            1 => Response.text(200, move big).with_content_type("application/problem+json; charset=utf-8"),
+            2 => Response.text(200, "tiny"),
+            3 => Response.text(200, move big).with_content_type("image/png"),
+            4 => Response.text(200, move big).with_content_type("text/event-stream"),
+            5 => Response.text(200, move big).with_header("Cache-Control", "public, no-transform"),
+            6 => Response.text(200, move big).with_header("Cache-Control", "ext=\"a, no-transform\", max-age=60"),
+            7 => Response.text(200, move big).with_header("Content-Encoding", "br"),
+            8 => Response.text(206, move big).with_header("Content-Range", "bytes 0-10/100"),
+            9 => Response.no_content(),
+            10 => Response {
+                status: 200,
+                content_type: "text/plain",
+                headers: "ETag: \"s1\"\r\nContent-Digest: sha-256=:ccc=:\r\n",
+                body: .SizedEmpty(4096),
+            },
+            11 => {
+                // High-entropy deterministic bytes that do not shrink at min_bytes = 16.
+                let buf: Vec<u8> = Vec.with_capacity_u8(64)
+                let x: u64 = 0x9e37_79b9_7f4a_7c15
+                for _ in 0..64 {
+                    x = x ^ (x >> 30)
+                    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    x = x ^ (x >> 27)
+                    buf.push((x & 0xff).to_u8())
+                }
+                Response.bytes(200, move buf).with_content_type("text/plain").with_header("ETag", "\"raw\"")
+            }
+            12 => Response.status_problem(422),
+            13 => Response.text(200, move big).with_header("ETag", "W/\"already\""),
+            14 => Response.text(500, move big),
+            16 => Response.empty(304)
+                .with_header("ETag", "\"m1\"")
+                .with_header("Repr-Digest", "sha-256=:mmm=:"),
+            17 => Response { status: 304, content_type: "image/png", headers: "", body: .Empty },
+            18 => Response { status: 200, content_type: "", headers: "Content-Type: text/csv\r\n", body: .Text("plain") },
+            19 => Response.text(400, "bad")
+                .with_header("Content-Digest", "sha-256=:ddd=:")
+                .with_header("Repr-Digest", "sha-256=:eee=:")
+                .with_header("ETag", "\"e1\"")
+                .with_header("X-Keep", "yes"),
+            20 => Response { status: 404, content_type: "text/plain", headers: "", body: .SizedEmpty(99) },
+            21 => Response { status: 200, content_type: "text/plain", headers: "ETag: \"z0\"\r\n", body: .SizedEmpty(0) },
+            _ => Response { status: 200, content_type: "", headers: "", body: .Text("plain") },
+        }
+    }
+}
+
+test "App.Compress negotiates zstd, gzip, and deflate with q-values and round-trips via decode_content" {
+    let expected = repeated_text("hello blood http middleware! ", 64)
+    let expected_bytes: [u8] = expected
+    provide { LayersFixtureApp, http.App.Compress(CompressConfig { min_bytes: 64 }) } {
+        // Tie-break order: zstd > gzip > deflate.
+        let rz = call_req(TestReq.get("/text").header("Accept-Encoding", "gzip, deflate, zstd"))
+        assert rz.status == 200
+        assert rz.header("Content-Encoding") == .Some("zstd")
+        assert rz.header("ETag") == .Some("W/\"v1\"")
+        assert rz.header("Content-Digest") is .None
+        assert rz.header("Repr-Digest") is .None
+        assert rz.header("Vary") == .Some("Accept-Encoding")
+        assert rz.body.len() < expected_bytes.len()
+        let dz = decode_content("zstd", rz.body.view_of(), 65_536)?
+        assert std.bytes.eq(dz.view_of(), expected_bytes)
+
+        // Explicit q-value picks gzip over zstd.
+        let rg = call_req(TestReq.get("/text").header("Accept-Encoding", "zstd;q=0.5, gzip;q=0.9, deflate;q=0.1"))
+        assert rg.header("Content-Encoding") == .Some("gzip")
+        let dg = decode_content("gzip", rg.body.view_of(), 65_536)?
+        assert std.bytes.eq(dg.view_of(), expected_bytes)
+
+        // Multiple Accept-Encoding lines and wildcard with explicit q=0 vetoes.
+        let rd = call_req(
+            TestReq.get("/text")
+                .header("Accept-Encoding", "zstd;q=0, gzip;q=0.000")
+                .header("accept-encoding", "*;Q=0.5"),
+        )
+        assert rd.header("Content-Encoding") == .Some("deflate")
+        let dd = decode_content("deflate", rd.body.view_of(), 65_536)?
+        assert std.bytes.eq(dd.view_of(), expected_bytes)
+
+        // Duplicate coding where one entry is q=0 stays rejected.
+        let veto = call_req(TestReq.get("/text").header("Accept-Encoding", "gzip;q=1, gzip;q=0"))
+        assert veto.header("Content-Encoding") is .None
+        assert veto.header("Vary") == .Some("Accept-Encoding")
+
+        // Explicit higher identity q-value stays uncompressed; missing Accept-Encoding still adds Vary.
+        let id_pref = call_req(TestReq.get("/text").header("Accept-Encoding", "identity;q=1, gzip;q=0.5"))
+        assert id_pref.header("Content-Encoding") is .None
+        assert id_pref.header("ETag") == .Some("\"v1\"")
+        assert id_pref.header("Vary") == .Some("Accept-Encoding")
+
+        let no_ae = call_req(TestReq.get("/text"))
+        assert no_ae.header("Content-Encoding") is .None
+        assert no_ae.header("Vary") == .Some("Accept-Encoding")
+
+        // Sub-1.0 q-value without explicit identity still compresses; *;q=0 returns 406 on 2xx.
+        let low_q = call_req(TestReq.get("/text").header("Accept-Encoding", "gzip;q=0.5"))
+        assert low_q.header("Content-Encoding") == .Some("gzip")
+        let star_zero = call_req(TestReq.get("/text").header("Accept-Encoding", "*;q=0"))
+        assert star_zero.status == 406
+        assert star_zero.header("Vary") == .Some("Accept-Encoding")
+        assert star_zero.body.is_empty()
+        // Explicit identity override rescues *;q=0; 500 error status is not masked as 406.
+        let star_id = call_req(TestReq.get("/text").header("Accept-Encoding", "*;q=0, identity;q=1"))
+        assert star_id.status == 200 && star_id.header("Content-Encoding") is .None
+        let err_sz = call_req(TestReq.get("/big-err").header("Accept-Encoding", "*;q=0"))
+        assert err_sz.status == 500
+
+        // Malformed q-values are ignored rather than enabling a coding.
+        let bad_q = call_req(TestReq.get("/text").header("Accept-Encoding", "gzip;q=1.5, zstd;q=0.1234, deflate;q=abc"))
+        assert bad_q.header("Content-Encoding") is .None
+
+        // Structured +json suffix compresses; already-weak ETag is preserved.
+        let rj = call_req(TestReq.get("/json").header("Accept-Encoding", "gzip"))
+        assert rj.header("Content-Encoding") == .Some("gzip")
+        let rw = call_req(TestReq.get("/weak-etag").header("Accept-Encoding", "gzip"))
+        assert rw.header("ETag") == .Some("W/\"already\"")
+
+        // HEAD matches GET's compressed Content-Length and Content-Encoding with empty wire body.
+        let rh = call_req(TestReq.head("/text").header("Accept-Encoding", "gzip"))
+        assert rh.header("Content-Encoding") == .Some("gzip")
+        assert rh.header("Content-Length") == rg.header("Content-Length")
+        assert rh.body.is_empty()
+    }
+}
+
+test "App.Compress skips ineligible responses and incompressible payloads" {
+    provide { LayersFixtureApp, http.App.Compress(CompressConfig { min_bytes: 16 }) } {
+        for path in ["/png", "/sse", "/notransform", "/partial", "/empty"] {
+            let r = call_req(TestReq.get(path).header("Accept-Encoding", "zstd, gzip, deflate"))
+            assert r.header("Content-Encoding") is .None
+            assert r.header("Vary") is .None
+        }
+        // Below min_bytes stays uncompressed when identity is ok, keeps Vary, and compresses if identity;q=0.
+        let sm = call_req(TestReq.get("/small").header("Accept-Encoding", "gzip"))
+        assert sm.header("Content-Encoding") is .None
+        assert sm.header("Vary") == .Some("Accept-Encoding")
+        let sm_force = call_req(TestReq.get("/small").header("Accept-Encoding", "gzip, identity;q=0"))
+        assert sm_force.header("Content-Encoding") == .Some("gzip")
+        let sm_dec = decode_content("gzip", sm_force.body.view_of(), 1024)?
+        assert std.bytes.eq(sm_dec.view_of(), b"tiny")
+
+        // 304 preserves Vary and keeps/drops/weakens ETag and Repr-Digest to match 200.
+        let nm_plain = call_req(TestReq.get("/not-modified"))
+        assert nm_plain.status == 304 && nm_plain.header("Vary") == .Some("Accept-Encoding")
+        assert nm_plain.header("ETag") == .Some("\"m1\"")
+        assert nm_plain.header("Repr-Digest") == .Some("sha-256=:mmm=:")
+        let nm = call_req(TestReq.get("/not-modified").header("Accept-Encoding", "gzip"))
+        assert nm.status == 304 && nm.header("Vary") == .Some("Accept-Encoding")
+        assert nm.header("ETag") == .Some("W/\"m1\"") && nm.header("Repr-Digest") is .None
+        let nm_force = call_req(TestReq.get("/not-modified").header("Accept-Encoding", "gzip, identity;q=0"))
+        assert nm_force.status == 304 && nm_force.header("ETag") == .Some("W/\"m1\"")
+        assert nm_force.header("Repr-Digest") is .None && nm_force.header("Content-Encoding") is .None
+        let nm_png = call_req(TestReq.get("/not-modified-png").header("Accept-Encoding", "gzip"))
+        assert nm_png.status == 304 && nm_png.header("Vary") is .None
+        let pre = call_req(TestReq.get("/preencoded").header("Accept-Encoding", "gzip"))
+        assert pre.header("Content-Encoding") == .Some("br")
+        assert pre.header("Vary") is .None
+
+        // Quoted "no-transform" inside an extension directive is not the no-transform directive.
+        let qcc = call_req(TestReq.get("/quoted-cc").header("Accept-Encoding", "gzip"))
+        assert qcc.header("Content-Encoding") == .Some("gzip")
+
+        // SizedEmpty on HEAD keeps Content-Length without Accept-Encoding, omits it when GET may compress.
+        let se_plain = call_req(TestReq.head("/sized-empty"))
+        assert se_plain.header("Content-Length") == .Some("4096")
+        assert se_plain.header("ETag") == .Some("\"s1\"")
+        assert se_plain.header("Vary") == .Some("Accept-Encoding")
+
+        let se = call_req(TestReq.head("/sized-empty").header("Accept-Encoding", "gzip"))
+        assert se.header("Content-Encoding") is .None
+        assert se.header("Content-Length") is .None
+        assert se.header("ETag") == .Some("W/\"s1\"")
+        assert se.header("Content-Digest") is .None
+        assert se.header("Vary") == .Some("Accept-Encoding")
+
+        let se_force = call_req(TestReq.head("/sized-empty").header("Accept-Encoding", "gzip, identity;q=0"))
+        assert se_force.header("Content-Encoding") == .Some("gzip")
+        assert se_force.header("Content-Length") is .None
+        assert se_force.header("ETag") == .Some("W/\"s1\"")
+
+        // SizedEmpty(0) is valid on GET and aligns its ETag with HEAD and 304.
+        let sz_get = call_req(TestReq.get("/sized-zero").header("Accept-Encoding", "gzip"))
+        let sz_head = call_req(TestReq.head("/sized-zero").header("Accept-Encoding", "gzip"))
+        assert sz_get.status == 200 && sz_get.header("ETag") == .Some("W/\"z0\"")
+        assert sz_head.header("ETag") == .Some("W/\"z0\"")
+        assert sz_get.header("Vary") == .Some("Accept-Encoding")
+
+        // Incompressible payload stays raw when identity is ok (weakening ETag to match 304/HEAD
+        // whenever a coding is negotiated, keeping it strong when none is), and encodes on identity;q=0.
+        let inc_plain = call_req(TestReq.get("/incompressible"))
+        assert inc_plain.header("ETag") == .Some("\"raw\"")
+        let inc = call_req(TestReq.get("/incompressible").header("Accept-Encoding", "gzip"))
+        assert inc.header("Content-Encoding") is .None
+        assert inc.header("ETag") == .Some("W/\"raw\"")
+        assert inc.body.len() == 64
+        let inc_force = call_req(TestReq.get("/incompressible").header("Accept-Encoding", "gzip, identity;q=0"))
+        assert inc_force.header("Content-Encoding") == .Some("gzip")
+        assert inc_force.header("ETag") == .Some("W/\"raw\"")
+        assert decode_content("gzip", inc_force.body.view_of(), 1024)?.len() == 64
+    }
+
+    // gzip_only skips zstd even when offered, and out-of-range level clamps cleanly.
+    let gz_only = CompressConfig { encodings: ContentEncodings.gzip_only(), min_bytes: 16, level: 99 }
+    provide { LayersFixtureApp, http.App.Compress(gz_only) } {
+        let r = call_req(TestReq.get("/text").header("Accept-Encoding", "zstd, gzip"))
+        assert r.header("Content-Encoding") == .Some("gzip")
+        // x-gzip is treated as an alias for gzip (RFC 9110 §8.4.1.3), including q=0 veto.
+        let xgz = call_req(TestReq.get("/text").header("Accept-Encoding", "x-gzip"))
+        assert xgz.header("Content-Encoding") == .Some("gzip")
+        let xgz_veto = call_req(TestReq.get("/text").header("Accept-Encoding", "x-gzip;q=0, *;q=1"))
+        assert xgz_veto.status == 200 && xgz_veto.header("Content-Encoding") is .None
+    }
+
+    // Body.UnsizedEmpty fails closed with 500 under BodyMode.Full.
+    let tx = std.bytes.Bytes.new()
+    write_response(
+        mut tx,
+        Response { status: 200, content_type: "text/plain", headers: "X-Leak: 1\r\n", body: .UnsizedEmpty },
+        b"",
+        false,
+        .Full,
+    )
+    let wire = std.bytes.to_str(tx.view_of())?
+    assert wire.starts_with("HTTP/1.1 500 ") && !wire.contains("X-Leak")
+
+    // All encodings disabled is a complete pass-through.
+    let off = CompressConfig {
+        encodings: ContentEncodings { gzip: false, zstd: false, deflate: false },
+        min_bytes: 1,
+    }
+    provide { LayersFixtureApp, http.App.Compress(off) } {
+        let r = call_req(TestReq.get("/text").header("Accept-Encoding", "gzip"))
+        assert r.header("Content-Encoding") is .None
+        assert r.header("Vary") is .None
+    }
+}
+
+test "App.DefaultHeader preserves existing headers and ignores invalid or framing headers" {
+    provide {
+        LayersFixtureApp,
+        http.App.DefaultHeader("X-Content-Type-Options", "nosniff"),
+        http.App.DefaultHeader("etag", "\"override\""),
+        http.App.DefaultHeader("Content-Length", "9999"),
+        http.App.DefaultHeader("X-Bad\r\n", "1"),
+        http.App.DefaultHeader("Content-Type", "application/json"),
+    } {
+        let r = call_req(TestReq.get("/text"))
+        assert r.header("X-Content-Type-Options") == .Some("nosniff")
+        assert r.header("ETag") == .Some("\"v1\"")
+        assert r.content_type() == .Some("text/plain")
+
+        let d = call_req(TestReq.get("/default-ct"))
+        assert d.content_type() == .Some("application/json")
+
+        // Dead raw Content-Type line in res.headers does not block DefaultHeader.
+        let raw_ct = call_req(TestReq.get("/raw-ct"))
+        assert raw_ct.content_type() == .Some("application/json")
+
+        let e = call_req(TestReq.get("/empty"))
+        assert e.status == 204
+        assert e.content_type() is .None
+        assert e.header("X-Content-Type-Options") == .Some("nosniff")
+
+        // Framing headers are also excluded from the in-memory Response.headers buffer.
+        let mem = call(.Get, "/text")
+        assert mem.header("Content-Length") is .None
+    }
+}
+
+test "App.JsonErrors, App.Compress, App.DefaultHeader, and App.Cors compose cleanly" {
+    let cors = CorsConfig {
+        allow_origins: ["https://app.example"],
+        allow_methods: "GET, OPTIONS",
+    }
+    provide {
+        LayersFixtureApp,
+        http.App.JsonErrors,
+        http.App.Compress(CompressConfig { min_bytes: 64 }),
+        http.App.DefaultHeader("X-Frame-Options", "DENY"),
+        http.App.Cors(move cors),
+    } {
+        let ok = call_req(
+            TestReq.get("/text")
+                .header("Origin", "https://app.example")
+                .header("Accept-Encoding", "gzip"),
+        )
+        assert ok.status == 200
+        assert ok.header("Content-Encoding") == .Some("gzip")
+        assert ok.header("X-Frame-Options") == .Some("DENY")
+        assert ok.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        let varies = ok.headers_all("Vary")
+        assert varies.len() == 2
+        assert varies[0] == "Accept-Encoding" && varies[1] == "Origin"
+
+        let miss = call_req(TestReq.get("/nope").header("Origin", "https://app.example"))
+        assert miss.status == 404
+        assert miss.content_type() == .Some("application/json")
+        assert miss.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+
+        let prob = call_req(TestReq.get("/problem"))
+        assert prob.status == 422
+        assert prob.content_type() == .Some("application/problem+json")
+
+        // JsonErrors strips stale digests and ETag while preserving unrelated headers.
+        let de = call_req(TestReq.get("/digest-err"))
+        assert de.status == 400 && de.content_type() == .Some("application/json")
+        assert de.header("Content-Digest") is .None
+        assert de.header("Repr-Digest") is .None
+        assert de.header("ETag") is .None
+        assert de.header("X-Keep") == .Some("yes")
+
+        // JsonErrors on HEAD with SizedEmpty omits Content-Length; on GET it still fails closed 500.
+        let he = call_req(TestReq.head("/head-err"))
+        assert he.status == 404 && he.content_type() == .Some("application/json")
+        assert he.header("Content-Length") is .None
+        let he_get = call_req(TestReq.get("/head-err"))
+        assert he_get.status == 500
+
+        let pre = call_req(TestReq.options("/text").header("Origin", "https://app.example"))
+        assert pre.status == 204
+        assert pre.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    }
+
+    // Even if stacked outside App.Compress, App.JsonErrors does not corrupt encoded bodies.
+    provide {
+        LayersFixtureApp,
+        http.App.Compress(CompressConfig { min_bytes: 64 }),
+        http.App.JsonErrors,
+    } {
+        let r = call_req(TestReq.get("/big-err").header("Accept-Encoding", "gzip"))
+        assert r.status == 500
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert r.content_type() == .Some("text/plain")
+        let dec = decode_content("gzip", r.body.view_of(), 65_536)?
+        assert dec.len() == repeated_text("hello blood http middleware! ", 64).len()
+    }
+}

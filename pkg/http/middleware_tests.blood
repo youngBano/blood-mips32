@@ -408,3 +408,37 @@ test "Request and At CORS wrappers delegate to cors_preflight and apply_cors" {
     at_get.apply_cors(mut ans_at, config)
     assert ans_at.headers == ans_req.headers
 }
+
+test "Response.with_vary deduplicates across lines case-insensitively and preserves wildcard" {
+    let r = Response.ok("hi")
+        .with_added_header("Vary", "Accept-Encoding, origin")
+        .with_vary("Origin")
+        .with_vary("Origin")
+        .with_vary("Accept-Language")
+        .with_vary("accept-encoding")
+        .with_vary("")
+        .with_vary("Origin, Cookie")
+        .with_vary("Bad\r\nHeader")
+    assert r.headers == "Vary: Accept-Encoding, origin\r\nVary: Accept-Language\r\n"
+
+    // Preexisting Vary: * stays unchanged (even across multiple Vary lines).
+    let star = Response.ok("hi")
+        .with_added_header("Vary", "*")
+        .with_vary("Origin")
+        .with_vary("*")
+    assert star.headers == "Vary: *\r\n"
+
+    let star_second = Response.ok("hi")
+        .with_added_header("Vary", "Accept-Encoding")
+        .with_added_header("Vary", "*")
+        .with_vary("Origin")
+    assert star_second.headers == "Vary: Accept-Encoding\r\nVary: *\r\n"
+
+    // Adding "*" when absent replaces earlier Vary lines while keeping unrelated headers.
+    let collapsed = Response.ok("hi")
+        .with_added_header("X-Keep", "1")
+        .with_added_header("Vary", "Origin")
+        .with_added_header("vary", "Accept-Encoding")
+        .with_vary("*")
+    assert collapsed.headers == "X-Keep: 1\r\nVary: *\r\n"
+}

@@ -44,22 +44,24 @@ priv const SERVE_READ: u64 = 4096;
 /// string; `Bytes` holds arbitrary binary bytes without UTF-8 encoding; `SizedEmpty(n)` carries
 /// only a declared byte length for `BodyMode.HeadOnly` responses (such as `HEAD`), holds zero
 /// buffered bytes, and must not be serialized as a full response body when `n > 0` (serializers
-/// fail closed with `500 Internal Server Error` and `Content-Length: 0`). Because the payload is
-/// absent, representation-rewriting helpers such as [[Response.into_json_error]] fall back to the
-/// canonical status message when given `SizedEmpty`.
+/// fail closed with `500 Internal Server Error` and `Content-Length: 0`). `UnsizedEmpty`
+/// likewise holds zero buffered bytes for `BodyMode.HeadOnly` responses whose `GET` byte length is
+/// unknown (omitting `Content-Length` per RFC 9110 §8.6 and §9.3.2, and failing closed with `500`
+/// under `BodyMode.Full`). Because the payload is absent, representation-rewriting helpers such as
+/// [[Response.into_json_error]] fall back to the canonical status message for both.
 @derive(std.Eq, std.Show)
 pub enum Body {
     Empty,
     Text(str),
     Bytes(Vec<u8>),
     SizedEmpty(u64),
+    UnsizedEmpty,
 }
 
-/// Byte length of `b` (for `SizedEmpty(n)`, the declared byte length `n`, even though
-/// [[Body.as_bytes]] returns an empty slice).
+/// Byte length of `b` (for `SizedEmpty(n)`, the declared byte length `n`; `0` for `UnsizedEmpty`).
 pub fn Body.len(b: Body) -> u64 {
     match b {
-        .Empty => 0,
+        .Empty | .UnsizedEmpty => 0,
         .Text(s) => s.len(),
         .Bytes(v) => v.len(),
         .SizedEmpty(n) => n,
@@ -74,7 +76,7 @@ pub fn Body.is_empty(b: Body) -> bool {
 /// Borrows `b`'s buffered bytes without allocating or encoding (`b""` for `SizedEmpty`).
 pub fn Body.as_bytes(b: Body) -> [u8] {
     match b {
-        .Empty | .SizedEmpty(_) => b"",
+        .Empty | .SizedEmpty(_) | .UnsizedEmpty => b"",
         .Text(s) => { let bytes: [u8] = s; bytes },
         .Bytes(v) => v.view_of(),
     }
@@ -370,6 +372,64 @@ pub fn Response.with_header(move r: Response, name: str, value: str) -> Response
     let prev: str = std.mem.replace(mut r.headers, "")
     r.headers = strip_header_lines(move prev, name)
     response_header(mut r, name, value)
+    r
+}
+
+/// Whether any CRLF-terminated `Vary` line in `headers` already contains `token` (ASCII
+/// case-insensitive) or `*` (RFC 9110 §12.5.5).
+priv fn vary_has_token(headers: str, token: str) -> bool {
+    let n: u64 = headers.len()
+    loop (pos: u64 = 0) {
+        if pos >= n { break false }
+        let eol: u64 = http.line_end_of(headers, pos, n)
+        if eol == n { break false }
+        let colon: u64 = http.token_end(headers, pos, eol)
+        if colon > pos && colon < eol && headers.byte(colon) == 58
+            && std.bytes.eq_ignore_ascii_case(headers, pos, colon, "vary")
+        {
+            let found: bool = loop (at: u64 = colon + 1) {
+                if at >= eol { break false }
+                let comma: u64 = std.text.find_byte_in(headers, at, eol, ',')
+                let t0: u64 = 0
+                let t1: u64 = 0
+                trim_ows(headers, at, comma, mut t0, mut t1)
+                if std.bytes.eq_ignore_ascii_case(headers, t0, t1, token)
+                    || (t1 - t0 == 1 && headers.byte(t0) == '*')
+                {
+                    break true
+                }
+                if comma >= eol { break false }
+                continue(comma + 1)
+            }
+            if found { break true }
+        }
+        continue(eol + 2)
+    }
+}
+
+/// Adds `token` to `r`'s `Vary` header idempotently (shared by [[Response.with_vary]], CORS, and
+/// [[App.Compress]]). Leaves `r` unchanged when `token` is not a single HTTP token, when any
+/// existing `Vary` line already lists `token` (ASCII case-insensitive) or `*`; when `token` is
+/// `"*"` and no `*` is present yet, replaces prior `Vary` lines with `Vary: *`.
+priv fn response_vary(mut r: Response, token: str) {
+    if token.len() == 0 || http.token_end(token, 0, token.len()) != token.len() { return }
+    if vary_has_token(r.headers, token) { return }
+    if token == "*" {
+        let prev: str = std.mem.replace(mut r.headers, "")
+        r.headers = strip_header_lines(move prev, "vary")
+    }
+    response_header(mut r, "Vary", token)
+}
+
+/// Adds a single field-name `token` (or `"*"`) to `r`'s `Vary` header idempotently (RFC 9110
+/// §12.5.5), checking every existing `Vary` line ASCII case-insensitively.
+///
+/// Leaves `r` unchanged when `token` is already listed, when any existing `Vary` line contains
+/// `*`, or when `token` is empty or not a single RFC 9110 token (rejecting commas, whitespace,
+/// and control bytes). Adding `"*"` when absent replaces earlier `Vary` lines with `Vary: *`;
+/// other new tokens append a `Vary: <token>` line so earlier lines stay intact.
+pub fn Response.with_vary(move r: Response, token: str) -> Response {
+    response_vary(mut r, token)
     r
 }
 
@@ -1188,6 +1248,16 @@ priv fn needs_default_content_type(status: u16, body: Body) -> bool {
     has_representation(status) && !(body is .Empty)
 }
 
+/// Whether `body` omits payload bytes and may only be serialized under `BodyMode.HeadOnly`.
+@inline
+priv fn body_requires_head_only(body: Body) -> bool {
+    match body {
+        .SizedEmpty(n) => n > 0u64,
+        .UnsizedEmpty => true,
+        .Empty | .Text | .Bytes => false,
+    }
+}
+
 /// Appends `a`'s status line, `date`, its own header lines (`"Server: blood\r\n"`), its
 /// `Content-Type` (defaulting to plain text when empty or invalid on a header line for a
 /// non-`Body.Empty` body on a status with a representation; no default is synthesized for
@@ -1214,15 +1284,13 @@ priv fn write_response_conn(mut tx: std.bytes.Bytes, move a: Response, date: [u8
     let status: u16 = valid_status(raw_status)
     let send_body: bool = body is BodyMode.Full
     let has_repr: bool = has_representation(status)
-    let mismatch: bool = send_body && has_repr && (match payload {
-        .SizedEmpty(n) => n > 0u64,
-        _ => false,
-    })
+    let mismatch: bool = send_body && has_repr && body_requires_head_only(payload)
     if mismatch {
         write_internal_error_empty(mut tx, date, conn)
         return
     }
     let default_ct = needs_default_content_type(status, payload)
+    let omit_len: bool = !send_body && has_repr && payload is .UnsizedEmpty
     let declared_len: u64 = payload.len()
     let raw_body: [u8] = payload.as_bytes()
     let body_bytes: u64 = if send_body && has_repr { raw_body.len() } else { 0 }
@@ -1259,7 +1327,12 @@ priv fn write_response_conn(mut tx: std.bytes.Bytes, move a: Response, date: [u8
     } else if default_ct {
         tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
     }
-    finish_known_response_len(mut tx, status, conn, raw_body, declared_len, send_body)
+    if omit_len {
+        append_conn_header(mut tx, conn)
+        tx.push_str("\r\n")
+    } else {
+        finish_known_response_len(mut tx, status, conn, raw_body, declared_len, send_body)
+    }
 }
 
 /// `routes` as an OpenAPI 3.1 document: one path per pattern, one operation per method, with its

@@ -163,7 +163,7 @@ layer App.Hello: http.App {
 }
 ```
 
-`main` provides it the same way: `provide { std.sys.Host, App.Hello } { http.serve(8080)? }`.
+`main` provides it the same way: `provide { std.sys.Host, App.Hello } { http.serve(8080)? }`. Stack built-in `App` middleware layers to the right of your app (outermost last): `http.App.JsonErrors`, `http.App.Compress(http.CompressConfig {})`, `http.App.DefaultHeader(name, value)`, and `http.App.Cors(move cors)`; use `Response.with_vary` to add `Vary` tokens idempotently across layers.
 
 ### Traps and recoverable failures
 

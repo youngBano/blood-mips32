@@ -413,14 +413,12 @@ priv fn exchange_write_reply(
         } else {
             conn
         }
-        let mismatch: bool = send_body && has_repr && (match body {
-            Body.SizedEmpty(n) => n > 0u64,
-            _ => false,
-        })
+        let mismatch: bool = send_body && has_repr && body_requires_head_only(body)
         if mismatch {
             write_internal_error_empty(mut tx, date, wire_conn)
         } else {
             let default_ct = needs_default_content_type(status, body)
+            let omit_len: bool = !send_body && has_repr && body is .UnsizedEmpty
             let declared_len: u64 = body.len()
             let raw_body: [u8] = body.as_bytes()
             let body_bytes: u64 = if send_body && has_repr { raw_body.len() } else { 0u64 }
@@ -431,7 +429,12 @@ priv fn exchange_write_reply(
             if !saw_ct && default_ct {
                 tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
             }
-            finish_known_response_len(mut tx, status, wire_conn, raw_body, declared_len, send_body)
+            if omit_len {
+                append_conn_header(mut tx, wire_conn)
+                tx.push_str("\r\n")
+            } else {
+                finish_known_response_len(mut tx, status, wire_conn, raw_body, declared_len, send_body)
+            }
         }
     }
     client_headers_zeroize(mut headers)

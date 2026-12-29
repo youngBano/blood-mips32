@@ -94,21 +94,6 @@ priv layer HelloApp: App {
     }
 }
 
-priv layer CorsWrapApp(move cfg: CorsConfig): App needs { App } {
-    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
-        App.routes(mut b)?
-    }
-
-    fn handle(mut req: Request) -> Response {
-        if cors_preflight(req.wire(), req.rx.view_of(), cfg) is .Some(pre) {
-            return pre
-        }
-        let res: Response = App.handle(mut req)
-        apply_cors(req.wire(), req.rx.view_of(), mut res, cfg)
-        res
-    }
-}
-
 priv layer ConflictApp: App {
     fn routes(mut b: RouterBuilder) fails { RouteConflict } {
         b.add(Method.Get, "/dup", 0u32)?
@@ -389,7 +374,7 @@ test "app: nested same-service CORS wrapper intercepts OPTIONS preflight and wra
         allow_methods: "GET, POST, OPTIONS",
         allow_headers: "Authorization, Content-Type",
     }
-    provide { HelloApp, CorsWrapApp(move cfg) } {
+    provide { HelloApp, http.App.Cors(move cfg) } {
         let pre: Response = call(Method.Options, "/hello", "Origin: https://app.example\r\n", "")
         assert pre.status == 204u16
         assert pre.headers.contains("Access-Control-Allow-Origin: https://app.example\r\n")
