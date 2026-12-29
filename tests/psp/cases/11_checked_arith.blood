@@ -1,0 +1,90 @@
+/// Tier 2 PSP test 11: Checked arithmetic non-trapping edge values & boundaries
+/// across 8/16/32/64-bit signed/unsigned add, sub, mul, neg, div, rem, shl, shr.
+namespace psp_test_11
+
+extern service TestLog {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+}
+
+fn check_i8_edges() -> i32 {
+    let a: i8 = 120i8
+    let b: i8 = 7i8
+    let s: i8 = a + b             // 127 (i8::MAX, non-trapping)
+    let d: i8 = -120i8 - 8i8      // -128 (i8::MIN, non-trapping)
+    let n: i8 = -s                // -127 (non-trapping)
+    let m: i8 = -16i8 * 8i8       // -128 (non-trapping)
+    let q: i8 = -128i8 / 2i8      // -64
+    let r: i8 = -127i8 % -1i8     // 0 (non-trapping since -127 != i8::MIN)
+    let sh: i8 = 1i8 << 7i8       // -128 (shift 7 < 8)
+    s.to_i32() + d.to_i32() + n.to_i32() + m.to_i32() + q.to_i32() + r.to_i32() + sh.to_i32()
+}
+
+fn check_u8_edges() -> i32 {
+    let a: u8 = 200u8 + 55u8      // 255
+    let b: u8 = 255u8 - 255u8     // 0
+    let c: u8 = 15u8 * 17u8       // 255
+    let d: u8 = 255u8 / 15u8      // 17
+    let e: u8 = 255u8 % 16u8      // 15
+    let f: u8 = 1u8 << 7u8        // 128
+    let g: u8 = 128u8 >> 7u8      // 1
+    a.to_i32() + b.to_i32() + c.to_i32() + d.to_i32() + e.to_i32() + f.to_i32() + g.to_i32()
+}
+
+fn check_i16_u16_edges() -> i32 {
+    let s16: i16 = 32700i16 + 67i16     // 32767
+    let n16: i16 = -s16                 // -32767
+    let m16: i16 = -256i16 * 128i16     // -32768
+    let u16_a: u16 = 65500u16 + 35u16   // 65535
+    let u16_m: u16 = 255u16 * 257u16    // 65535
+    let sh16: u16 = 1u16 << 15u16       // 32768
+    s16.to_i32() + n16.to_i32() + m16.to_i32() + u16_a.to_i32() + u16_m.to_i32() + sh16.to_i32()
+}
+
+fn check_i32_u32_edges() -> i32 {
+    let imax: i32 = 2147483640i32 + 7i32          // 2147483647
+    let imin: i32 = -2147483640i32 - 8i32         // -2147483648
+    let neg_ok: i32 = -imax                       // -2147483647
+    let mul_ok: i32 = 46340i32 * 46340i32         // 2147395600
+    let div_ok: i32 = imin / 2i32                 // -1073741824
+    let rem_ok: i32 = -2147483647i32 % -1i32      // 0
+    let umax: u32 = 4294967290u32 + 5u32          // 0xFFFFFFFF
+    let usub: u32 = umax - 4294967295u32          // 0
+    let umul: u32 = 65535u32 * 65537u32           // 0xFFFFFFFF
+    let sh32: u32 = (1u32 << 31u32) >> 31u32      // 1
+    (imax + neg_ok) + (mul_ok - 2147395600i32) + (div_ok + 1073741824i32) + rem_ok + usub.to_i32() + (umul - umax).to_i32() + sh32.to_i32()
+}
+
+fn check_i64_u64_edges() -> i32 {
+    let a: i64 = 9223372036854775800i64 + 7i64    // i64::MAX
+    let b: i64 = -a                               // -i64::MAX
+    let c: i64 = b - 1i64                         // i64::MIN
+    let d: i64 = c / 2i64                         // -4611686018427387904
+    let e: i64 = 3037000499i64 * 3037000499i64    // 9223372030926249001 (< i64::MAX)
+    let f: i64 = -3037000499i64 * 3037000499i64   // -9223372030926249001
+    let ua: u64 = 18446744073709551610u64 + 5u64  // u64::MAX
+    let ub: u64 = ua - 18446744073709551615u64    // 0
+    let um: u64 = 4294967295u64 * 4294967297u64   // u64::MAX
+    let ush: u64 = (1u64 << 63u64) >> 63u64       // 1
+    let s1 = if (a + b) == 0i64 { 1i32 } else { 0i32 }
+    let s2 = if d == -4611686018427387904i64 { 2i32 } else { 0i32 }
+    let s3 = if (e + f) == 0i64 { 4i32 } else { 0i32 }
+    let s4 = if ub == 0u64 && um == ua && ush == 1u64 { 8i32 } else { 0i32 }
+    s1 + s2 + s3 + s4
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    provide { TestLog } {
+        let r1 = check_i8_edges()
+        let r2 = check_u8_edges()
+        let r3 = check_i16_u16_edges()
+        let r4 = check_i32_u32_edges()
+        let r5 = check_i64_u64_edges()
+        TestLog.log_i32(1i32, r1)
+        TestLog.log_i32(2i32, r2)
+        TestLog.log_i32(3i32, r3)
+        TestLog.log_i32(4i32, r4)
+        TestLog.log_i32(5i32, r5)
+        r5
+    }
+}

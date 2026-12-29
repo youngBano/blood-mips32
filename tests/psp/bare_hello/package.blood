@@ -1,0 +1,5 @@
+Package {
+    name: "psp_bare_hello"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["module_start", "blood_psp_thread_entry", "psp_bare_*", "__emutls_*", "__atomic_*", "pthread_*", "__udivdi3", "__umoddi3", "__divdi3", "__moddi3", "__unorddf2", "__eqdf2"] }
+}

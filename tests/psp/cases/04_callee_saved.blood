@@ -1,0 +1,42 @@
+/// PSP test 04: deep recursion with high live-variable pressure across calls to stress
+/// O32 callee-saved `$s0-$s7`, `$fp`, and `$ra` preservation under `canary.S`.
+namespace psp_test_04
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+}
+
+priv fn stress(depth: i32, seed: i32) -> i32 needs { PspHarness } {
+    if depth <= 0i32 {
+        return seed
+    }
+    let v0: i32 = seed.wrapping_add(1i32)
+    let v1: i32 = seed.wrapping_add(2i32)
+    let v2: i32 = seed.wrapping_add(3i32)
+    let v3: i32 = seed.wrapping_add(4i32)
+    let v4: i32 = seed.wrapping_add(5i32)
+    let v5: i32 = seed.wrapping_add(6i32)
+    let v6: i32 = seed.wrapping_add(7i32)
+    let v7: i32 = seed.wrapping_add(8i32)
+    let sub: i32 = stress(depth - 1i32, seed.wrapping_add(depth))
+    if depth == 2i32 {
+        PspHarness.log_i32(depth, sub)
+    }
+    sub.wrapping_add(v0)
+        .wrapping_add(v1)
+        .wrapping_add(v2)
+        .wrapping_add(v3)
+        .wrapping_add(v4)
+        .wrapping_add(v5)
+        .wrapping_add(v6)
+        .wrapping_add(v7)
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    provide { PspHarness } {
+        let res: i32 = stress(5i32, 3i32)
+        PspHarness.log_i32(99i32, res)
+        res
+    }
+}

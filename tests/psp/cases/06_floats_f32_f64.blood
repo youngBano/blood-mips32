@@ -1,0 +1,31 @@
+/// PSP test 06: hardware single-precision COP1 `f32` mixed with soft-float `f64`
+/// (libgcc libcalls + O32 GPR-pair FFI via `psp_test_f64_mul_add`).
+namespace psp_test_06
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+    fn f64_mul_add(a: f64, b: f64, c: f64) -> f64 = "psp_test_f64_mul_add"
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    let a32: f32 = 3.5f32
+    let b32: f32 = 2.25f32
+    let c32: f32 = a32 * b32 + 1.125f32
+    let s32: i32 = (c32 * 100.0f32).to_i32()
+
+    let a64: f64 = 1.5f64
+    let b64: f64 = 2.0f64
+    let c64: f64 = 0.25f64
+    let local64: f64 = a64 * b64 + c64
+    let s64_local: i32 = (local64 * 100.0f64).to_i32()
+
+    provide { PspHarness } {
+        let ffi64: f64 = PspHarness.f64_mul_add(a64, b64, c64)
+        let s64_ffi: i32 = (ffi64 * 100.0f64).to_i32()
+        PspHarness.log_i32(1i32, s32)
+        PspHarness.log_i32(2i32, s64_local)
+        PspHarness.log_i32(3i32, s64_ffi)
+        s32 + s64_local + s64_ffi
+    }
+}

@@ -1,0 +1,100 @@
+/// PSP test 10 (Batch 3): Atomics (`__atomic_*_{1,2,4,8}`, `fence`/`sync`),
+/// unaligned `LoadLe` / `StoreLe` (`u16`/`u32`/`u64` at offsets 1, 3, 5), and `TypeSize` (`size_of`/`align_of`).
+namespace psp_test_10
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+}
+
+priv fn test_atomics_u8() -> i32 {
+    let a = std.sync.Atomic.new<u8>(10u8)
+    let p0: u8 = a.fetch_add(5u8, std.sync.Ordering.SeqCst)
+    let v1: u8 = a.load(std.sync.Ordering.Acquire)
+    let (old_ok, ok1) = a.compare_exchange(15u8, 42u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    let (old_no, ok2) = a.compare_exchange(15u8, 99u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    let v2: u8 = a.load(std.sync.Ordering.Relaxed)
+    if p0 == 10u8 && v1 == 15u8 && old_ok == 15u8 && ok1 && old_no == 42u8 && !ok2 && v2 == 42u8 { 1i32 } else { 0i32 }
+}
+
+priv fn test_atomics_u16() -> i32 {
+    let a = std.sync.Atomic.new<u16>(0x1000u16)
+    let p0: u16 = a.fetch_or(0x0055u16, std.sync.Ordering.SeqCst)
+    let p1: u16 = a.fetch_and(0xFF0Fu16, std.sync.Ordering.SeqCst)
+    let v1: u16 = a.load(std.sync.Ordering.Acquire)
+    let prev: u16 = a.swap(0xBEEFu16, std.sync.Ordering.AcqRel)
+    let v2: u16 = a.load(std.sync.Ordering.Relaxed)
+    if p0 == 0x1000u16 && p1 == 0x1055u16 && v1 == 0x1005u16 && prev == 0x1005u16 && v2 == 0xBEEFu16 { 1i32 } else { 0i32 }
+}
+
+priv fn test_atomics_u32() -> i32 {
+    let a = std.sync.Atomic.new<u32>(100u32)
+    a.store(250u32, std.sync.Ordering.Release)
+    std.sync.fence(std.sync.Ordering.SeqCst)
+    let p0: u32 = a.fetch_add(50u32, std.sync.Ordering.AcqRel)
+    let p1: u32 = a.fetch_sub(75u32, std.sync.Ordering.AcqRel)
+    let (c1, ok1) = a.compare_exchange(225u32, 999u32, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+    let (c2, ok2) = a.compare_exchange(225u32, 777u32, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+    let v: u32 = a.load(std.sync.Ordering.Acquire)
+    if p0 == 250u32 && p1 == 300u32 && c1 == 225u32 && ok1 && c2 == 999u32 && !ok2 && v == 999u32 { 1i32 } else { 0i32 }
+}
+
+priv fn test_atomics_u64() -> i32 {
+    let base: u64 = 0x0000_0001_FFFF_FFFEu64
+    let a = std.sync.Atomic.new<u64>(base)
+    let p0: u64 = a.fetch_add(5u64, std.sync.Ordering.SeqCst)
+    let v1: u64 = a.load(std.sync.Ordering.Acquire)
+    let expected_v1: u64 = 0x0000_0002_0000_0003u64
+    let target_v2: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+    let (c1, ok1) = a.compare_exchange(expected_v1, target_v2, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+    let (c2, ok2) = a.compare_exchange(expected_v1, 0u64, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+    let sw: u64 = a.swap(0x1122_3344_5566_7788u64, std.sync.Ordering.AcqRel)
+    let v3: u64 = a.load(std.sync.Ordering.Relaxed)
+    if p0 == base && v1 == expected_v1 && c1 == expected_v1 && ok1 && c2 == target_v2 && !ok2 && sw == target_v2 && v3 == 0x1122_3344_5566_7788u64 {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn test_unaligned_le() -> i32 {
+    let arr: [u8; 24] = [0u8; 24]
+    // Write u16 at offset 1, u32 at offset 3, u64 at offset 5 (all unaligned on MIPS32!)
+    std.bytes.store_u16_le_slice(mut arr, 1u64, 0xABCDu16)
+    let b1: u8 = arr[1u64]
+    let b2: u8 = arr[2u64]
+    std.bytes.store_u32_le_slice(mut arr, 3u64, 0x1234_5678u32)
+    let r32: u32 = std.bytes.load_u32_le(arr, 3u64)
+    std.bytes.store_u64_le_slice(mut arr, 7u64, 0x0123_4567_89AB_CDEFu64)
+    let r64: u64 = std.bytes.load_u64_le(arr, 7u64)
+    if b1 == 0xCDu8 && b2 == 0xABu8 && r32 == 0x1234_5678u32 && r64 == 0x0123_4567_89AB_CDEFu64 { 1i32 } else { 0i32 }
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    let s_u8: i32 = std.mem.size_of<u8>().to_i32()
+    let s_u32: i32 = std.mem.size_of<u32>().to_i32()
+    let s_u64: i32 = std.mem.size_of<u64>().to_i32()
+    let a_u64: i32 = std.mem.align_of<u64>().to_i32()
+    let s_at64: i32 = std.mem.size_of<std.sync.Atomic<u64>>().to_i32()
+
+    let ok_u8: i32 = test_atomics_u8()
+    let ok_u16: i32 = test_atomics_u16()
+    let ok_u32: i32 = test_atomics_u32()
+    let ok_u64: i32 = test_atomics_u64()
+    let ok_le: i32 = test_unaligned_le()
+
+    provide { PspHarness } {
+        PspHarness.log_i32(1i32, s_u8)
+        PspHarness.log_i32(2i32, s_u32)
+        PspHarness.log_i32(3i32, s_u64)
+        PspHarness.log_i32(4i32, a_u64)
+        PspHarness.log_i32(5i32, s_at64)
+        PspHarness.log_i32(6i32, ok_u8)
+        PspHarness.log_i32(7i32, ok_u16)
+        PspHarness.log_i32(8i32, ok_u32)
+        PspHarness.log_i32(9i32, ok_u64)
+        PspHarness.log_i32(10i32, ok_le)
+    }
+
+    s_u8 + s_u32 + s_u64 + a_u64 + s_at64 + ok_u8 + ok_u16 + ok_u32 + ok_u64 + ok_le
+}

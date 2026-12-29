@@ -1,0 +1,33 @@
+/// PSP test 05: `.rodata` constant tables, `.data` mutable globals (via harness), and
+/// cross-function calls to verify `R_MIPS_HI16`/`R_MIPS_LO16` and `R_MIPS_26` survive `psp-prxgen`.
+namespace psp_test_05
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+    fn cell_add(delta: i32) -> i32 = "psp_test_cell_add"
+}
+
+priv const RODATA_TABLE: [i32; 4] = [11i32, 22i32, 33i32, 44i32]
+
+priv fn rodata_sum() -> i32 {
+    RODATA_TABLE[0u64] + RODATA_TABLE[1u64] + RODATA_TABLE[2u64] + RODATA_TABLE[3u64]
+}
+
+priv fn cross_call_mix(x: i32, y: i32) -> i32 {
+    x * 3i32 + y
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    provide { PspHarness } {
+        let rsum: i32 = rodata_sum()
+        let g1: i32 = PspHarness.cell_add(RODATA_TABLE[0u64])
+        let g2: i32 = PspHarness.cell_add(RODATA_TABLE[3u64])
+        let mixed: i32 = cross_call_mix(rsum, g2)
+        PspHarness.log_i32(1i32, rsum)
+        PspHarness.log_i32(2i32, g1)
+        PspHarness.log_i32(3i32, g2)
+        PspHarness.log_i32(4i32, mixed)
+        mixed
+    }
+}

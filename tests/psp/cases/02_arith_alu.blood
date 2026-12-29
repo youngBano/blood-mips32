@@ -1,0 +1,40 @@
+/// PSP test 02: integer ALU, signed/unsigned ops, Allegrex-safe multiply (`mult`/`mflo`),
+/// division/remainder, shifts, bitwise ops, and negative constants.
+namespace psp_test_02
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    let a: i32 = -123i32
+    let b: i32 = 45i32
+    let s_add: i32 = a + b
+    let s_sub: i32 = a - b
+    let s_mul: i32 = a * b
+    let s_div: i32 = a / b
+    let s_rem: i32 = a % b
+
+    let u: u32 = 0x1234_5678u32
+    let shl_v: i32 = (u << 4u32).to_i32()
+    let shr_v: i32 = (u >> 8u32).to_i32()
+    let bit_v: i32 = ((a ^ b) & 0x00FFi32) | 0x0F00i32
+
+    provide { PspHarness } {
+        PspHarness.log_i32(1i32, s_add)
+        PspHarness.log_i32(2i32, s_sub)
+        PspHarness.log_i32(3i32, s_mul)
+        PspHarness.log_i32(4i32, s_div)
+        PspHarness.log_i32(5i32, s_rem)
+        PspHarness.log_i32(6i32, shl_v)
+        PspHarness.log_i32(7i32, shr_v)
+        PspHarness.log_i32(8i32, bit_v)
+    }
+
+    s_add.wrapping_add(s_sub)
+        .wrapping_add(s_mul)
+        .wrapping_add(s_div)
+        .wrapping_add(s_rem)
+        .wrapping_add(bit_v)
+}

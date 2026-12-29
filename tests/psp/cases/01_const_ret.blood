@@ -1,0 +1,7 @@
+/// PSP smoke test 01: minimal O32 return value (`42`).
+namespace psp_test_01
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    42i32
+}

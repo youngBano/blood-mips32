@@ -1,0 +1,78 @@
+/// PSP test 07: Allegrex extension semantics (`min`, `max`, `wsbw`, `bitrev`) across
+/// edge-case inputs (`0`, `-1`, `0x12345678`, `INT32_MIN`, `INT32_MAX`).
+namespace psp_test_07
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+}
+
+priv fn s_min(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn s_max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// 32-bit byte-swap (`wsbw` semantics).
+priv fn bswap32(x: u32) -> u32 {
+    ((x & 0x0000_00FFu32) << 24u32)
+        | ((x & 0x0000_FF00u32) << 8u32)
+        | ((x & 0x00FF_0000u32) >> 8u32)
+        | ((x & 0xFF00_0000u32) >> 24u32)
+}
+
+/// 32-bit bit-reversal (`bitrev` semantics).
+priv fn bitrev32(x: u32) -> u32 {
+    let v: u32 = x
+    let r: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 32u32 {
+        r = (r << 1u32) | (v & 1u32)
+        v = v >> 1u32
+        i = i + 1u32
+    }
+    r
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    let imin: i32 = std.i32.MIN
+    let imax: i32 = std.i32.MAX
+    let sample: i32 = 0x1234_5678i32
+
+    let m1: i32 = s_min(imin, imax)
+    let m2: i32 = s_max(imin, imax)
+    let m3: i32 = s_min(-1i32, 0i32)
+    let m4: i32 = s_max(-1i32, 0i32)
+
+    let sw0: i32 = bswap32(0u32).to_i32()
+    let sw1: i32 = bswap32(0xFFFF_FFFFu32).to_i32()
+    let sw2: i32 = bswap32(sample.to_u32()).to_i32()
+
+    let br0: i32 = bitrev32(0u32).to_i32()
+    let br1: i32 = bitrev32(0xFFFF_FFFFu32).to_i32()
+    let br2: i32 = bitrev32(sample.to_u32()).to_i32()
+    let br_min: i32 = bitrev32(imin.to_u32()).to_i32()
+
+    provide { PspHarness } {
+        PspHarness.log_i32(1i32, m1)
+        PspHarness.log_i32(2i32, m2)
+        PspHarness.log_i32(3i32, m3)
+        PspHarness.log_i32(4i32, m4)
+        PspHarness.log_i32(5i32, sw0)
+        PspHarness.log_i32(6i32, sw1)
+        PspHarness.log_i32(7i32, sw2)
+        PspHarness.log_i32(8i32, br0)
+        PspHarness.log_i32(9i32, br1)
+        PspHarness.log_i32(10i32, br2)
+        PspHarness.log_i32(11i32, br_min)
+    }
+
+    m1.wrapping_add(m2)
+        .wrapping_add(m3)
+        .wrapping_add(m4)
+        .wrapping_add(sw2)
+        .wrapping_add(br2)
+        .wrapping_add(br_min)
+}

@@ -1,0 +1,124 @@
+/// PSP test 08 (Batch 1): Native Allegrex & MIPS32 bit-manipulation builtins parity test.
+/// Covers: trailing_zeros (incl. 0), leading_zeros (incl. 0), swap_bytes (u16/u32/u64),
+/// popcount (u32/u64), mul_hi (u32/u64), 32-bit/64-bit rotate_left & rotate_right
+/// (shifts 0, 1, 31, 32, 33, 63), and carrying_add / borrowing_sub (u32/u64).
+namespace psp_test_08
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+}
+
+priv fn tz32(x: u32) -> u32 { x.trailing_zeros() }
+priv fn tz16(x: u16) -> u16 { x.trailing_zeros() }
+priv fn tz8(x: u8) -> u8 { x.trailing_zeros() }
+priv fn tz64(x: u64) -> u64 { x.trailing_zeros() }
+
+priv fn lz32(x: u32) -> u32 { x.leading_zeros() }
+priv fn lz16(x: u16) -> u16 { x.leading_zeros() }
+priv fn lz8(x: u8) -> u8 { x.leading_zeros() }
+priv fn lz64(x: u64) -> u64 { x.leading_zeros() }
+
+priv fn bswap16(x: u16) -> u16 { x.swap_bytes() }
+priv fn bswap32(x: u32) -> u32 { x.swap_bytes() }
+priv fn bswap64(x: u64) -> u64 { x.swap_bytes() }
+
+priv fn pop32(x: u32) -> u32 { x.popcount() }
+priv fn pop64(x: u64) -> u64 { x.popcount() }
+
+priv fn mulhi32(a: u32, b: u32) -> u32 { a.mul_hi(b) }
+priv fn mulhi64(a: u64, b: u64) -> u64 { a.mul_hi(b) }
+
+priv fn ror32(x: u32, n: u32) -> u32 { x.rotate_right(n) }
+priv fn rol32(x: u32, n: u32) -> u32 { x.rotate_left(n) }
+priv fn ror64(x: u64, n: u64) -> u64 { x.rotate_right(n) }
+priv fn rol64(x: u64, n: u64) -> u64 { x.rotate_left(n) }
+
+priv fn addc32(a: u32, b: u32, c: bool) -> (u32, bool) { a.carrying_add(b, c) }
+priv fn subb32(a: u32, b: u32, c: bool) -> (u32, bool) { a.borrowing_sub(b, c) }
+priv fn addc64(a: u64, b: u64, c: bool) -> (u64, bool) { a.carrying_add(b, c) }
+priv fn subb64(a: u64, b: u64, c: bool) -> (u64, bool) { a.borrowing_sub(b, c) }
+
+priv fn fold64(x: u64) -> i32 {
+    let lo: u32 = (x & 0xFFFF_FFFFu64).to_u32()
+    let hi: u32 = ((x >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+    (lo ^ hi).to_i32()
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    // 1. trailing_zeros (including 0 on all widths)
+    let t0: i32 = (tz32(0u32) + tz16(0u16).to_u32() + tz8(0u8).to_u32() + tz64(0u64).to_u32()).to_i32()
+    let t1: i32 = (tz32(0x8000_0000u32) + tz64(0x0000_0008_0000_0000u64).to_u32()).to_i32()
+
+    // 2. leading_zeros (including 0 on all widths)
+    let l0: i32 = (lz32(0u32) + lz16(0u16).to_u32() + lz8(0u8).to_u32() + lz64(0u64).to_u32()).to_i32()
+    let l1: i32 = (lz64(0x0000_0000_0000_0010u64).to_u32() + lz64(0x0010_0000_0000_0000u64).to_u32()).to_i32()
+
+    // 3. swap_bytes (u16, i16 sign check, u32, u64)
+    let s16_u: i32 = bswap16(0x1234u16).to_i32()
+    let s16_s: i32 = bswap16(0x0180u16).to_i16().to_i32()
+    let s32: i32 = bswap32(0x1234_5678u32).to_i32()
+    let s64: i32 = fold64(bswap64(0x0123_4567_89AB_CDEFu64))
+
+    // 4. popcount (u32, u64)
+    let p0: i32 = (pop32(0u32) + pop32(0xFFFF_FFFFu32) + pop32(0xA5A5_5A5Au32) + pop64(0xF0F0_F0F0_0F0F_0F0Fu64).to_u32()).to_i32()
+
+    // 5. mul_hi (u32, u64)
+    let mh32_a: i32 = mulhi32(0x8000_0000u32, 4u32).to_i32()
+    let mh32_b: i32 = mulhi32(0xFFFF_FFFFu32, 0xFFFF_FFFFu32).to_i32()
+    let mh64: i32 = fold64(mulhi64(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64))
+
+    // 6. 32-bit & 64-bit rotates across boundary shifts (0, 1, 31, 32, 33, 63)
+    let r32: i32 = (ror32(0x1234_5678u32, 8u32) ^ rol32(0x1234_5678u32, 8u32)).to_i32()
+    let x64: u64 = 0x0123_4567_89AB_CDEFu64
+    let rr0: i32 = fold64(ror64(x64, 0u64))
+    let rr1: i32 = fold64(ror64(x64, 1u64))
+    let rr31: i32 = fold64(ror64(x64, 31u64))
+    let rr32: i32 = fold64(ror64(x64, 32u64))
+    let rr33: i32 = fold64(ror64(x64, 33u64))
+    let rr63: i32 = fold64(ror64(x64, 63u64))
+    let rl_check: i32 =
+        (if rol64(x64, 0u64) == ror64(x64, 0u64) { 1i32 } else { 0i32 })
+        + (if rol64(x64, 1u64) == ror64(x64, 63u64) { 2i32 } else { 0i32 })
+        + (if rol64(x64, 31u64) == ror64(x64, 33u64) { 4i32 } else { 0i32 })
+        + (if rol64(x64, 32u64) == ror64(x64, 32u64) { 8i32 } else { 0i32 })
+        + (if rol64(x64, 33u64) == ror64(x64, 31u64) { 16i32 } else { 0i32 })
+        + (if rol64(x64, 63u64) == ror64(x64, 1u64) { 32i32 } else { 0i32 })
+
+    // 7. CarryArith (u32, u64)
+    let (ca32_v, ca32_c) = addc32(0xFFFF_FFFFu32, 1u32, false)
+    let (sb32_v, sb32_b) = subb32(0u32, 0u32, true)
+    let (ca64_v, ca64_c) = addc64(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64, true)
+    let (sb64_v, sb64_b) = subb64(0u64, 1u64, false)
+    let carry_pack: i32 =
+        (if ca32_v == 0u32 && ca32_c { 1i32 } else { 0i32 })
+        + (if sb32_v == 0xFFFF_FFFFu32 && sb32_b { 2i32 } else { 0i32 })
+        + (if ca64_v == 0xFFFF_FFFF_FFFF_FFFFu64 && ca64_c { 4i32 } else { 0i32 })
+        + (if sb64_v == 0xFFFF_FFFF_FFFF_FFFFu64 && sb64_b { 8i32 } else { 0i32 })
+
+    provide { PspHarness } {
+        PspHarness.log_i32(1i32, t0)
+        PspHarness.log_i32(2i32, t1)
+        PspHarness.log_i32(3i32, l0)
+        PspHarness.log_i32(4i32, l1)
+        PspHarness.log_i32(5i32, s16_u)
+        PspHarness.log_i32(6i32, s16_s)
+        PspHarness.log_i32(7i32, s32)
+        PspHarness.log_i32(8i32, s64)
+        PspHarness.log_i32(9i32, p0)
+        PspHarness.log_i32(10i32, mh32_a)
+        PspHarness.log_i32(11i32, mh32_b)
+        PspHarness.log_i32(12i32, mh64)
+        PspHarness.log_i32(13i32, r32)
+        PspHarness.log_i32(14i32, rr0)
+        PspHarness.log_i32(15i32, rr1)
+        PspHarness.log_i32(16i32, rr31)
+        PspHarness.log_i32(17i32, rr32)
+        PspHarness.log_i32(18i32, rr33)
+        PspHarness.log_i32(19i32, rr63)
+        PspHarness.log_i32(20i32, rl_check)
+        PspHarness.log_i32(21i32, carry_pack)
+    }
+
+    t0 + t1 + l0 + l1 + p0 + rl_check + carry_pack
+}
