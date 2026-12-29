@@ -188,13 +188,41 @@ priv fn response_header(mut a: Response, name: str, value: str) {
     a.headers.push("\r\n")
 }
 
-/// Ensures `a.headers` can accept `need` more bytes in at most one allocation, preserving any
-/// capacity already reserved on an empty buffer. Keeps single short headers inline (`<= 23` B SSO);
-/// once a second header pushes past SSO, reserves at least 192 B so stacked middleware layers share
-/// one backing block instead of reallocating per header.
+/// Drops any trailing fragment of `a.headers` not terminated by `CRLF`, matching
+/// [[write_header_lines]] so appending a new header cannot splice onto a malformed raw line (for
+/// example turning `"X-Test: 1"` + `"Content-Encoding: gzip\r\n"` into one `X-Test` header).
+@cold
+priv fn response_trim_unterminated_header(mut a: Response) {
+    let n = a.headers.len()
+    let keep: u64 = 0
+    loop (at: u64 = 0) {
+        if at >= n { break }
+        let eol = http.line_end_of(a.headers, at, n)
+        if eol == n { break }
+        keep = eol + 2
+        continue(keep)
+    }
+    if keep == 0 {
+        std.text.clear(mut a.headers)
+    } else {
+        let out = std.text.with_capacity(keep)
+        out.push(a.headers[0..keep])
+        a.headers = out
+    }
+}
+
+/// Ensures `a.headers` ends on a `CRLF` boundary (dropping any unterminated trailing fragment) and
+/// can accept `need` more bytes in at most one allocation, preserving any capacity already reserved
+/// on an empty buffer. Keeps single short headers inline (`<= 23` B SSO); once a second header
+/// pushes past SSO, reserves at least 192 B so stacked middleware layers share one backing block
+/// instead of reallocating per header.
 @inline
 priv fn response_reserve_headers(mut a: Response, need: u64) {
     let cur = a.headers.len()
+    if cur > 0 && (cur < 2 || a.headers.byte(cur - 2) != '\r' || a.headers.byte(cur - 1) != '\n') {
+        response_trim_unterminated_header(mut a)
+        cur = a.headers.len()
+    }
     let total = cur.saturating_add(need)
     if total <= 23 { return }
     let target = if cur > 0 && total < 192 { 192 } else { total }
@@ -633,9 +661,14 @@ pub fn Response.with_headers(move r: Response, move headers: HeaderBuf) -> Respo
         r.content_type = content_type
     }
     if lines.len() > 0 {
+        let cur = r.headers.len()
+        if cur > 0 && (cur < 2 || r.headers.byte(cur - 2) != '\r' || r.headers.byte(cur - 1) != '\n') {
+            response_trim_unterminated_header(mut r)
+        }
         if r.headers.len() == 0 {
             r.headers = lines
         } else {
+            response_reserve_headers(mut r, lines.len())
             r.headers.push(lines)
         }
     }

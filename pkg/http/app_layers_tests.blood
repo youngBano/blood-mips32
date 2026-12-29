@@ -32,6 +32,7 @@ priv layer LayersFixtureApp: App {
         b.add(.Get, "/digest-err", 19)?
         b.add(.Get, "/head-err", 20)?
         b.add(.Get, "/sized-zero", 21)?
+        b.add(.Get, "/unterm", 22)?
     }
 
     fn handle(mut req: Request) -> Response {
@@ -84,6 +85,7 @@ priv layer LayersFixtureApp: App {
                 .with_header("X-Keep", "yes"),
             20 => Response { status: 404, content_type: "text/plain", headers: "", body: .SizedEmpty(99) },
             21 => Response { status: 200, content_type: "text/plain", headers: "ETag: \"z0\"\r\n", body: .SizedEmpty(0) },
+            22 => Response { status: 200, content_type: "text/plain", headers: "Vary: Accept-Encoding\r\nX-Test: 1", body: .Text(move big) },
             _ => Response { status: 200, content_type: "", headers: "", body: .Text("plain") },
         }
     }
@@ -425,4 +427,56 @@ test "App.Compress reuses scratch byte-identically across alternating codings an
         assert pre.header("Access-Control-Allow-Headers") == .Some("Content-Type")
         assert pre.header("Access-Control-Max-Age") == .Some("600")
     }
+}
+
+test "appending headers drops an unterminated trailing raw line instead of splicing onto it" {
+    let expected = repeated_text("hello blood http middleware! ", 64)
+    provide {
+        LayersFixtureApp,
+        http.App.Compress(CompressConfig { min_bytes: 64 }),
+        http.App.DefaultHeader("X-Frame-Options", "DENY"),
+        http.App.Cors(CorsConfig { allow_origins: ["https://app.example"] }),
+    } {
+        let r = call_req(
+            TestReq.get("/unterm")
+                .header("Accept-Encoding", "gzip")
+                .header("Origin", "https://app.example"),
+        )
+        assert r.status == 200
+        assert r.header("X-Test") is .None
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert r.header("X-Frame-Options") == .Some("DENY")
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        let dec = decode_content("gzip", r.body.view_of(), 65_536)?
+        assert dec.len() == expected.len()
+    }
+
+    // Short SSO path (total <= 23), bare LF, trailing CR, 1-byte fragment, and with_headers.
+    let s1 = Response { status: 200, content_type: "text/plain", headers: "X: 1", body: .Empty }
+        .with_added_header("Y", "2")
+    assert s1.headers == "Y: 2\r\n"
+
+    let s2 = Response { status: 200, content_type: "text/plain", headers: "A: 1\r\nB: 2\n", body: .Empty }
+        .with_header("C", "3")
+    assert s2.headers == "A: 1\r\nC: 3\r\n"
+
+    let s3 = Response { status: 200, content_type: "text/plain", headers: "A: 1\r\nB: 2\r", body: .Empty }
+        .with_vary("Origin")
+    assert s3.headers == "A: 1\r\nVary: Origin\r\n"
+
+    let s4 = Response { status: 200, content_type: "text/plain", headers: "X", body: .Empty }
+        .with_added_header("Y", "2")
+    assert s4.headers == "Y: 2\r\n"
+
+    let hb1 = HeaderBuf.new()
+    assert hb1.push("X-Ok", "yes")
+    let s5 = Response { status: 200, content_type: "text/plain", headers: "X-Bad: 1", body: .Empty }
+        .with_headers(move hb1)
+    assert s5.headers == "X-Ok: yes\r\n"
+
+    let hb2 = HeaderBuf.new()
+    assert hb2.push("X-Ok", "yes")
+    let s6 = Response { status: 200, content_type: "text/plain", headers: "A: 1\r\nX-Bad: 1", body: .Empty }
+        .with_headers(move hb2)
+    assert s6.headers == "A: 1\r\nX-Ok: yes\r\n"
 }
