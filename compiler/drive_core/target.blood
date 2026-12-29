@@ -54,6 +54,12 @@ pub const WASM32_UNKNOWN: Target = Target { spec: compiler.TargetSpec.wasm32(.Fr
 pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP1) }
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { spec: .Android }
+/// Generic bare-metal little-endian MIPS32r2 (`mipsel-unknown-none`).
+pub const MIPSEL_NONE: Target = Target { spec: compiler.TargetSpec.mips32(.None) }
+/// Sony PSP user mode (MIPS32 Allegrex, O32 ABI, single-float COP1, PRX-compatible ELF32).
+pub const PSP_MIPS32: Target = Target { spec: compiler.TargetSpec.mips32(.PspUser) }
+/// Sony PSP kernel mode (MIPS32 Allegrex, `mod_attribute = 0x1000`, KSEG1 MMIO enabled).
+pub const PSP_KERNEL_MIPS32: Target = Target { spec: compiler.TargetSpec.mips32(.PspKernel) }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
@@ -131,7 +137,7 @@ pub fn Target.is_coff(t: Target) -> bool {
 /// Whether `t` emits ELF objects (Linux GNU, musl, or Android).
 @budget(max_heap_allocs: 0)
 pub fn Target.is_elf(t: Target) -> bool {
-    t.obj_format() is compiler.ObjFormat.Elf
+    t.obj_format() is compiler.ObjFormat.Elf || t.obj_format() is compiler.ObjFormat.Elf32Mips
 }
 
 /// Whether `t` emits WebAssembly modules (`wasm32-unknown` or `wasm32-wasi`).
@@ -156,6 +162,18 @@ pub fn Target.is_linux(t: Target) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn Target.is_android(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Android
+}
+
+/// Whether `t` targets Sony PSP (user or kernel privilege mode).
+@budget(max_heap_allocs: 0)
+pub fn Target.is_psp(t: Target) -> bool {
+    t.os() is compiler.TargetOsKind.PspUser || t.os() is compiler.TargetOsKind.PspKernel
+}
+
+/// Whether `t` targets Sony PSP kernel privilege mode (`psp-kernel` / `mipsel-sony-psp-kernel`).
+@budget(max_heap_allocs: 0)
+pub fn Target.is_psp_kernel(t: Target) -> bool {
+    t.os() is compiler.TargetOsKind.PspKernel
 }
 
 /// The target `text` names: one of the eighteen short names (`macos-arm64`, `wasm32-wasi`,

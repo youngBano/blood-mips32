@@ -63,7 +63,7 @@ pub fn compiler.apple_sdk(os: TargetOsKind) -> Option<AppleSdk> {
         TargetOsKind.VisionOsSimulator => .Some(AppleSdk.XrSimulator),
         TargetOsKind.WatchOs => .Some(AppleSdk.WatchOs),
         TargetOsKind.WatchOsSimulator => .Some(AppleSdk.WatchSimulator),
-        TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown => .None,
+        TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown | TargetOsKind.None | TargetOsKind.PspUser | TargetOsKind.PspKernel => .None,
     }
 }
 
@@ -82,7 +82,7 @@ pub fn compiler.apple_os_runs_on_mac(os: TargetOsKind) -> bool {
         TargetOsKind.MacOs | TargetOsKind.MacCatalyst | TargetOsKind.IosSimulator
         | TargetOsKind.TvosSimulator | TargetOsKind.VisionOsSimulator | TargetOsKind.WatchOsSimulator => true,
         TargetOsKind.Ios | TargetOsKind.Tvos | TargetOsKind.VisionOs | TargetOsKind.WatchOs
-        | TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown => false,
+        | TargetOsKind.Linux | TargetOsKind.Android | TargetOsKind.Windows | TargetOsKind.Wasi | TargetOsKind.Unknown | TargetOsKind.None | TargetOsKind.PspUser | TargetOsKind.PspKernel => false,
     }
 }
 
@@ -202,6 +202,69 @@ pub enum LlvmTarget {
     Aarch64Watchos,
     Aarch64WatchosSimulator,
     Aarch64Android,
+    MipselNone,
+    MipselPsp,
+    MipselPspKernel,
+}
+
+/// Axis 2 (CPU / Subtarget) for MIPS32: separates generic MIPS32r2 O32 from Sony PSP Allegrex.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum MipsCpu {
+    None,
+    Generic,
+    Allegrex,
+}
+
+/// Pure `Copy` MIPS32 CPU feature profile driving instruction legality, FPU mode, atomics, and ELF flags.
+@derive(std.Eq, Copy)
+pub struct MipsFeatures {
+    pub cpu: MipsCpu,
+    /// `true` on generic MIPS32r2 (`mul rd, rs, rt` legal); `false` on Allegrex (must use `mult`/`mflo`).
+    pub has_3op_mul: bool,
+    /// `true` on Allegrex (hardware COP1 `f32` only; `f64` lowers to soft-float libcalls).
+    pub single_float_only: bool,
+    /// `true` on Allegrex (`min`, `max`, `wsbw`, `bitrev`, `clz`/`clo`, `madd`/`msub`).
+    pub has_allegrex_ext: bool,
+    /// `true` when `$gp`-relative small-data relocations (`.sdata`/`.sbss`/`R_MIPS_GPREL16`) are forbidden.
+    pub no_gp_rel: bool,
+    /// Maximum native lock-free atomic width in bits (`32` on generic MIPS32r2 `ll`/`sc`; `0` on Allegrex).
+    pub max_atomic_width: u8,
+    /// ELF32 `e_flags` word for `EM_MIPS` object emission.
+    pub elf_flags: u32,
+}
+
+/// Standard MIPS32r2 O32 (`EF_MIPS_ARCH_32R2 | EF_MIPS_ABI_O32 | EF_MIPS_NOREORDER`).
+pub const MIPS_FEATURES_GENERIC: MipsFeatures = MipsFeatures {
+    cpu: MipsCpu.Generic,
+    has_3op_mul: true,
+    single_float_only: false,
+    has_allegrex_ext: false,
+    no_gp_rel: false,
+    max_atomic_width: 32u8,
+    elf_flags: 0x7000_1001u32,
+}
+
+/// Allegrex MIPS32 (`EF_MIPS_ARCH_2 | EF_MIPS_ABI_O32 | EF_MIPS_NOREORDER`, `EF_MIPS_MACH = 0`).
+/// Uses `EF_MIPS_MACH = 0` (`0x1000_1001`) so `ld.lld -m elf32ltsmip` links Blood native `.o` files
+/// directly with stock `clang -march=mips2 -mabi=32` C11 `.o` files with zero binary patching,
+/// while `psp-fixup-imports`/`psp-prxgen`/PPSSPP accept `0x1000_1001` cleanly.
+pub const MIPS_FEATURES_ALLEGREX: MipsFeatures = MipsFeatures {
+    cpu: MipsCpu.Allegrex,
+    has_3op_mul: false,
+    single_float_only: true,
+    has_allegrex_ext: true,
+    no_gp_rel: true,
+    max_atomic_width: 0u8,
+    elf_flags: 0x1000_1001u32,
+}
+
+/// Resolve the `MipsFeatures` table row for a `MipsCpu`.
+@budget(max_heap_allocs: 0)
+pub fn compiler.mips_features(cpu: MipsCpu) -> MipsFeatures {
+    match cpu {
+        MipsCpu.Allegrex => MIPS_FEATURES_ALLEGREX,
+        MipsCpu.Generic | MipsCpu.None => MIPS_FEATURES_GENERIC,
+    }
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -210,18 +273,20 @@ pub enum TargetArch {
     Aarch64,
     X86_64,
     Wasm32,
+    Mips32,
 }
 
-/// The canonical LLVM architecture token (`aarch64`, `x86_64`, `wasm32`).
+/// The canonical LLVM architecture token (`aarch64`, `x86_64`, `wasm32`, `mipsel`).
 pub fn TargetArch.llvm_name(a: TargetArch) -> str {
     match a {
         TargetArch.Aarch64 => "aarch64",
         TargetArch.X86_64 => "x86_64",
         TargetArch.Wasm32 => "wasm32",
+        TargetArch.Mips32 => "mipsel",
     }
 }
 
-/// The operating system (or WebAssembly runtime) a target compiles and links for.
+/// The operating system (or WebAssembly/embedded runtime) a target compiles and links for.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum TargetOsKind {
     MacOs,
@@ -239,6 +304,9 @@ pub enum TargetOsKind {
     WatchOs,
     WatchOsSimulator,
     Android,
+    None,
+    PspUser,
+    PspKernel,
 }
 
 /// The object and executable container format a target emits.
@@ -246,6 +314,7 @@ pub enum TargetOsKind {
 pub enum ObjFormat {
     MachO,
     Elf,
+    Elf32Mips,
     Coff,
     Wasm,
 }
@@ -330,10 +399,11 @@ pub struct TargetProfile {
     blame_section: BlameSection,
     errno: ErrnoKind,
     endian: Endian,
+    mips_cpu: MipsCpu = MipsCpu.None,
 }
 
-/// All eighteen machine profiles in canonical order, projected from [[TargetSpec.profile]].
-pub const TARGET_PROFILES: [TargetProfile; 18] = [
+/// All twenty-one machine profiles in canonical order, projected from [[TargetSpec.profile]].
+pub const TARGET_PROFILES: [TargetProfile; 21] = [
     target_profile(.Aarch64MacOs), target_profile(.X86_64MacOs),
     target_profile(.X86_64Linux), target_profile(.Aarch64Linux),
     target_profile(.X86_64Windows), target_profile(.Aarch64Windows),
@@ -343,6 +413,7 @@ pub const TARGET_PROFILES: [TargetProfile; 18] = [
     target_profile(.Aarch64TvosSimulator), target_profile(.Aarch64Xros),
     target_profile(.Aarch64XrosSimulator), target_profile(.Aarch64Watchos),
     target_profile(.Aarch64WatchosSimulator), target_profile(.Aarch64Android),
+    target_profile(.MipselNone), target_profile(.MipselPsp), target_profile(.MipselPspKernel),
 ]
 
 /// The `TargetProfile` for `t`, projected via [[TargetSpec.profile]] with zero heap allocation.
@@ -372,6 +443,9 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Aarch64WatchosSimulator =>
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
+        LlvmTarget.MipselNone => ("mipsel-none", "mipsel-unknown-none"),
+        LlvmTarget.MipselPsp => ("psp", "mipsel-sony-psp"),
+        LlvmTarget.MipselPspKernel => ("psp-kernel", "mipsel-sony-psp-kernel"),
     }
 }
 
@@ -386,7 +460,7 @@ pub fn TargetProfile.exe_ext(p: TargetProfile) -> str {
     match p.obj_format {
         ObjFormat.Coff => ".exe",
         ObjFormat.Wasm => ".wasm",
-        ObjFormat.MachO | ObjFormat.Elf => "",
+        ObjFormat.MachO | ObjFormat.Elf | ObjFormat.Elf32Mips => "",
     }
 }
 
@@ -394,7 +468,7 @@ pub fn TargetProfile.exe_ext(p: TargetProfile) -> str {
 pub fn TargetProfile.dylib_ext(p: TargetProfile) -> str {
     match p.obj_format {
         ObjFormat.MachO => ".dylib",
-        ObjFormat.Elf => ".so",
+        ObjFormat.Elf | ObjFormat.Elf32Mips => ".so",
         ObjFormat.Coff => ".dll",
         ObjFormat.Wasm => ".wasm",
     }
@@ -405,7 +479,7 @@ pub fn TargetProfile.test_bin_ext(p: TargetProfile) -> str {
     match p.obj_format {
         ObjFormat.Coff => ".exe",
         ObjFormat.Wasm => ".wasm",
-        ObjFormat.MachO | ObjFormat.Elf => ".bin",
+        ObjFormat.MachO | ObjFormat.Elf | ObjFormat.Elf32Mips => ".bin",
     }
 }
 
@@ -422,7 +496,7 @@ pub fn TargetProfile.os_tag(p: TargetProfile) -> u8 {
         | .Tvos | .TvosSimulator | .VisionOs | .VisionOsSimulator
         | .WatchOs | .WatchOsSimulator => 1,
         .Windows => 2,
-        .Wasi | .Unknown => 3,
+        .Wasi | .Unknown | .None | .PspUser | .PspKernel => 3,
     }
 }
 
@@ -443,17 +517,59 @@ pub fn TargetProfile.is_coff(p: TargetProfile) -> bool { p.obj_format is .Coff }
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_wasm(p: TargetProfile) -> bool { p.obj_format is ObjFormat.Wasm }
 
+/// Whether this target is Sony PSP (user or kernel privilege mode).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.is_psp(p: TargetProfile) -> bool {
+    p.os is TargetOsKind.PspUser || p.os is TargetOsKind.PspKernel
+}
+
+/// Whether this target is Sony PSP kernel privilege mode (`psp-kernel` / `mipsel-sony-psp-kernel`).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.is_psp_kernel(p: TargetProfile) -> bool {
+    p.os is TargetOsKind.PspKernel
+}
+
+/// Compile-time PSP `SceModuleInfo.mod_attribute` (`0x0000` user mode, `0x1000` kernel mode).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.psp_mod_attribute(p: TargetProfile) -> u16 {
+    if p.os is TargetOsKind.PspKernel { 0x1000u16 } else { 0x0000u16 }
+}
+
+/// Compile-time capability gate for KSEG1 kernel MMIO access (enabled only for `PspKernel`).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.allows_kernel_mmio(p: TargetProfile) -> bool {
+    p.os is TargetOsKind.PspKernel
+}
+
+/// The MIPS32 CPU feature profile for `p`.
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.mips_features(p: TargetProfile) -> MipsFeatures {
+    mips_features(p.mips_cpu)
+}
+
+/// Maximum native lock-free atomic width in bits (`0` forces `__atomic_*` libcalls; projected
+/// from the CPU feature profile for MIPS32 so Generic MIPS32r2 allows 32-bit atomics while
+/// Allegrex forces libcalls).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.max_atomic_width(p: TargetProfile) -> u8 {
+    match p.arch {
+        TargetArch.Mips32 => p.mips_features().max_atomic_width,
+        TargetArch.Wasm32 => 32u8,
+        TargetArch.Aarch64 | TargetArch.X86_64 => 64u8,
+    }
+}
+
 /// Whether this target is freestanding (no host OS libc; emits the freestanding runtime unit).
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.is_freestanding(p: TargetProfile) -> bool {
     match p.os {
-        TargetOsKind.Unknown => true,
+        TargetOsKind.Unknown | TargetOsKind.None => true,
         TargetOsKind.MacOs | TargetOsKind.Linux | TargetOsKind.Windows | TargetOsKind.Wasi
         | TargetOsKind.Ios | TargetOsKind.IosSimulator | TargetOsKind.MacCatalyst
         | TargetOsKind.Tvos | TargetOsKind.TvosSimulator
         | TargetOsKind.VisionOs | TargetOsKind.VisionOsSimulator
         | TargetOsKind.WatchOs | TargetOsKind.WatchOsSimulator
-        | TargetOsKind.Android => false,
+        | TargetOsKind.Android | TargetOsKind.PspUser | TargetOsKind.PspKernel => false,
     }
 }
 
@@ -485,6 +601,10 @@ pub fn compiler.target_is_coff(t: LlvmTarget) -> bool { target_profile(t).is_cof
 /// Whether `t` emits WebAssembly.
 @budget(max_heap_allocs: 0)
 pub fn compiler.target_is_wasm(t: LlvmTarget) -> bool { target_profile(t).is_wasm() }
+
+/// Whether `t` targets Sony PSP (MIPS32 Allegrex).
+@budget(max_heap_allocs: 0)
+pub fn compiler.target_is_psp(t: LlvmTarget) -> bool { target_profile(t).is_psp() }
 
 /// Whether `t` is freestanding (no host OS libc).
 @budget(max_heap_allocs: 0)
@@ -527,7 +647,7 @@ pub fn TargetProfile.uses_comdat(p: TargetProfile) -> bool {
 priv enum SuffixEmpty { Allow, Require }
 /// The C environment / ABI family is independent of the LLVM machine layout: Linux has two (`Gnu` and `Musl`), and Android uses `Android` (Bionic).
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
-pub enum ParsedEnv { Darwin, Gnu, Msvc, Wasm, Musl, Android }
+pub enum ParsedEnv { Darwin, Gnu, Msvc, Wasm, Musl, Android, Psp }
 
 /// 64-bit native CPU architectures shared by macOS, Linux, and Windows.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
@@ -559,8 +679,11 @@ pub enum DarwinTarget { MacOs(NativeArch), App(AppleApp) }
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum WasmEnv { Freestanding, WasiP1 }
 
+/// 32-bit little-endian MIPS32 target operating system / privilege mode.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum MipsTarget { None, PspUser, PspKernel }
+
 /// Closed, valid-by-construction compilation target.
-/// Exact cardinality: 2 macOS + 9 Apple app + 4 Linux + 2 Windows + 1 Android + 2 Wasm32 = 20.
 @derive(std.Eq, std.Ord, std.Show, bind.Pack, Copy)
 pub enum TargetSpec {
     Darwin(DarwinTarget),
@@ -568,6 +691,7 @@ pub enum TargetSpec {
     Windows(NativeArch),
     Android,
     Wasm32(WasmEnv),
+    Mips32(MipsTarget),
 }
 
 impl std.Hash for TargetSpec {
@@ -588,6 +712,8 @@ pub fn TargetSpec.linux(arch: NativeArch, libc: LinuxLibc = .Gnu) -> TargetSpec 
 pub fn TargetSpec.windows(arch: NativeArch) -> TargetSpec { .Windows(arch) }
 
 pub fn TargetSpec.wasm32(env: WasmEnv) -> TargetSpec { .Wasm32(env) }
+
+pub fn TargetSpec.mips32(t: MipsTarget) -> TargetSpec { .Mips32(t) }
 
 /// The default `TargetSpec` for an `LlvmTarget` (Linux maps to glibc).
 pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
@@ -610,6 +736,9 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Aarch64Watchos => TargetSpec.apple_app(.WatchOs(.Device)),
         .Aarch64WatchosSimulator => TargetSpec.apple_app(.WatchOs(.Simulator)),
         .Aarch64Android => .Android,
+        .MipselNone => TargetSpec.mips32(.None),
+        .MipselPsp => TargetSpec.mips32(.PspUser),
+        .MipselPspKernel => TargetSpec.mips32(.PspKernel),
     }
 }
 
@@ -634,6 +763,9 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
         .Android => .Aarch64Android,
         .Wasm32(.Freestanding) => .Wasm32Unknown,
         .Wasm32(.WasiP1) => .Wasm32Wasi,
+        .Mips32(.None) => .MipselNone,
+        .Mips32(.PspUser) => .MipselPsp,
+        .Mips32(.PspKernel) => .MipselPspKernel,
     }
 }
 
@@ -646,6 +778,7 @@ pub fn TargetSpec.arch(s: TargetSpec) -> TargetArch {
         },
         .Darwin(.App) | .Android => .Aarch64,
         .Wasm32 => .Wasm32,
+        .Mips32 => .Mips32,
     }
 }
 
@@ -656,6 +789,7 @@ pub fn TargetSpec.obj_format(s: TargetSpec) -> ObjFormat {
         .Linux | .Android => .Elf,
         .Windows => .Coff,
         .Wasm32 => .Wasm,
+        .Mips32 => .Elf32Mips,
     }
 }
 
@@ -667,7 +801,7 @@ priv fn TargetSpec.errno(s: TargetSpec) -> ErrnoKind {
         .Windows => .MsvcErrno,
         .Android => .BionicErrno,
         .Wasm32(.WasiP1) => .WasiWeakLocation,
-        .Wasm32(.Freestanding) => .FreestandingStub,
+        .Wasm32(.Freestanding) | .Mips32 => .FreestandingStub,
     }
 }
 
@@ -679,7 +813,8 @@ pub fn TargetSpec.env(s: TargetSpec) -> ParsedEnv {
         .Linux { libc: .Musl, .. } => .Musl,
         .Windows => .Msvc,
         .Android => .Android,
-        .Wasm32 => .Wasm,
+        .Wasm32 | .Mips32(.None) => .Wasm,
+        .Mips32(.PspUser) | .Mips32(.PspKernel) => .Psp,
     }
 }
 
@@ -694,7 +829,7 @@ pub fn TargetSpec.default_cpu_flag(s: TargetSpec) -> Option<str> {
             if apple_os_runs_on_mac(apple_app_os(app)) { .Some("-mcpu=apple-m1") } else { .None },
         .Linux { arch: .Aarch64, .. } => .Some("-march=armv8.2-a+dotprod+lse"),
         .Windows(.Aarch64) => .Some("-march=armv8-a+lse+crypto"),
-        .Android => .None,
+        .Android | .Mips32 => .None,
         .Wasm32 => .Some("-msimd128"),
     }
 }
@@ -717,7 +852,12 @@ priv fn apple_app_os(app: AppleApp) -> TargetOsKind {
 /// The `TargetProfile` for `s`, projected directly with zero heap allocation.
 pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
     let arch = s.arch()
-    let ptr_width: PtrWidth = match arch { .Aarch64 | .X86_64 => .B64, .Wasm32 => .B32 }
+    let ptr_width: PtrWidth = match arch { .Aarch64 | .X86_64 => .B64, .Wasm32 | .Mips32 => .B32 }
+    let mips_cpu: MipsCpu = match s {
+        .Mips32(.None) => .Generic,
+        .Mips32(.PspUser) | .Mips32(.PspKernel) => .Allegrex,
+        _ => .None,
+    }
     let (os, c_abi, c_narrow_int_ext, c_bool_ext, weak_strategy, blame_section): (
         TargetOsKind, CAbi, CNarrowIntExt, CBoolExt, WeakStrategy, BlameSection,
     ) = match s {
@@ -741,11 +881,17 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
             (.Unknown, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .Omitted),
         .Wasm32(.WasiP1) =>
             (.Wasi, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .DotBloodBlame),
+        .Mips32(.None) =>
+            (.None, .MipsO32, .SignZeroExt, .ZeroExt, .ElfComdat, .Omitted),
+        .Mips32(.PspUser) =>
+            (.PspUser, .MipsO32, .SignZeroExt, .ZeroExt, .ElfComdat, .Omitted),
+        .Mips32(.PspKernel) =>
+            (.PspKernel, .MipsO32, .SignZeroExt, .ZeroExt, .ElfComdat, .Omitted),
     }
     TargetProfile {
         target: s.llvm_target(), arch, os, ptr_width, c_abi, c_narrow_int_ext, c_bool_ext,
         obj_format: s.obj_format(), weak_strategy, blame_section, errno: s.errno(),
-        endian: .Little,
+        endian: .Little, mips_cpu,
     }
 }
 
@@ -754,7 +900,7 @@ pub fn TargetSpec.triple(s: TargetSpec) -> str {
     match s {
         .Linux { arch: .X86_64, libc: .Musl } => "x86_64-unknown-linux-musl",
         .Linux { arch: .Aarch64, libc: .Musl } => "aarch64-unknown-linux-musl",
-        .Linux { libc: .Gnu, .. } | .Darwin | .Windows | .Android | .Wasm32 =>
+        .Linux { libc: .Gnu, .. } | .Darwin | .Windows | .Android | .Wasm32 | .Mips32 =>
             target_names(s.llvm_target()).1,
     }
 }
@@ -763,12 +909,13 @@ pub fn TargetSpec.triple(s: TargetSpec) -> str {
 /// `clang -dumpmachine` prints it (`x86_64-redhat-linux-gnu`, `x86_64-alpine-linux-musl`,
 /// `x86_64-suse-linux`); it names no ABI of its own, so it is accepted on Linux only.
 @derive(Copy)
-priv enum ParsedVendor { None, Apple, Pc, Unknown, Distro }
+priv enum ParsedVendor { None, Apple, Pc, Unknown, Distro, Sony }
 
 priv fn triple_vendor_named(part: str) -> Option<ParsedVendor> {
     if part == "apple" { .Some(ParsedVendor.Apple) }
     else if part == "pc" { .Some(ParsedVendor.Pc) }
     else if part == "unknown" { .Some(ParsedVendor.Unknown) }
+    else if part == "sony" { .Some(ParsedVendor.Sony) }
     else { .None }
 }
 
@@ -799,6 +946,8 @@ priv fn triple_arch_named(part: str) -> Option<TargetArch> {
         .Some(TargetArch.X86_64)
     } else if part == "wasm32" {
         .Some(TargetArch.Wasm32)
+    } else if part == "mipsel" {
+        .Some(TargetArch.Mips32)
     } else {
         .None
     }
@@ -833,6 +982,8 @@ priv fn triple_os_named(part: str) -> Option<TargetOsKind> {
     }
     if part == "linux" { Option.Some(TargetOsKind.Linux) }
     else if part == "windows" { Option.Some(TargetOsKind.Windows) }
+    else if part == "psp" { Option.Some(TargetOsKind.PspUser) }
+    else if part == "none" { Option.Some(TargetOsKind.None) }
     else if part == "wasi"
         || (part.starts_with("wasip") && triple_is_version_suffix(part, 5, SuffixEmpty.Require))
         || (part.starts_with("wasi") && triple_is_version_suffix(part, 4, SuffixEmpty.Require))
@@ -902,7 +1053,8 @@ priv fn triple_default_env(os: TargetOsKind) -> ParsedEnv {
         .Linux => .Gnu,
         .Android => .Android,
         .Windows => .Msvc,
-        .Wasi | .Unknown => .Wasm,
+        .Wasi | .Unknown | .None => .Wasm,
+        .PspUser | .PspKernel => .Psp,
     }
 }
 
@@ -1028,6 +1180,9 @@ priv fn parse_triple_checked(name: str) -> Result<TargetSpec, AppleTripleRejecti
         } else if parts[3] == "macabi" {
             if !(parsed_os is TargetOsKind.Ios) { return .Err(.Unrecognized) }
             os = TargetOsKind.MacCatalyst
+        } else if parts[3] == "kernel" {
+            if !(parsed_os is TargetOsKind.PspUser) { return .Err(.Unrecognized) }
+            os = TargetOsKind.PspKernel
         } else {
             let .Some(parsed_env) = triple_env_named(parts[3]) else { return .Err(.Unrecognized) }
             env = .Some(parsed_env)
@@ -1042,6 +1197,9 @@ priv fn parse_triple_checked(name: str) -> Result<TargetSpec, AppleTripleRejecti
         return .Err(.Unrecognized)
     }
     if vendor is ParsedVendor.Distro && !(os is TargetOsKind.Linux) { return .Err(.Unrecognized) }
+    let is_psp_os = os is TargetOsKind.PspUser || os is TargetOsKind.PspKernel
+    if vendor is ParsedVendor.Sony && !is_psp_os { return .Err(.Unrecognized) }
+    if is_psp_os && !(vendor is ParsedVendor.Sony) { return .Err(.Unrecognized) }
     let resolved_env: ParsedEnv = match env {
         .Some(value) => value,
         .None => triple_default_env(os),

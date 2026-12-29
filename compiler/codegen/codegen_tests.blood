@@ -706,7 +706,7 @@ test "target profiles move to codegen with triples and artifact suffixes intact"
         assert target_from_name_or_triple(p.spelling()) == Option.Some(pt)
         assert pt.profile() == p
         assert pt.triple() == p.triple()
-        assert p.obj_format == ObjFormat.MachO || p.obj_format == ObjFormat.Elf || p.obj_format == ObjFormat.Coff || p.obj_format == ObjFormat.Wasm
+        assert p.obj_format == ObjFormat.MachO || p.obj_format == ObjFormat.Elf || p.obj_format == ObjFormat.Elf32Mips || p.obj_format == ObjFormat.Coff || p.obj_format == ObjFormat.Wasm
     }
     assert TargetArch.Aarch64.llvm_name() == "aarch64" && TargetArch.X86_64.llvm_name() == "x86_64" && TargetArch.Wasm32.llvm_name() == "wasm32"
     let musl_x64 = TargetSpec.linux(.X86_64, .Musl)

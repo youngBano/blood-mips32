@@ -530,7 +530,7 @@ priv fn lp_inspect_link_input_bytes(
             }
             return lp_macho_inspect(b, is_job_obj)
         }
-        compiler.ObjFormat.Elf => {
+        compiler.ObjFormat.Elf | compiler.ObjFormat.Elf32Mips => {
             if is_job_obj {
                 lp_push_elf64_file_deplibs_strict(b, mut deplibs, mut dep_seen)
             } else {
@@ -811,7 +811,7 @@ priv fn ar_init_sections(bytes: [u8], spans: Vec<(u64, u64)>, format: compiler.O
             .Elf => elf64_init_sections(payload)
             .MachO => macho_thin_init_sections(payload)
             .Coff => coff_obj_init_sections(payload, .AllowShort)
-            .Wasm => .Unknown
+            .Wasm | .Elf32Mips => .Unknown
         }
         state = merge_init_sections(state, item)
         if state is .Present { return .Present }
@@ -873,7 +873,7 @@ priv fn object_init_sections(bytes: [u8], format: compiler.ObjFormat) -> ObjectI
             }
             coff_obj_init_sections(bytes, .Reject)
         }
-        .Wasm => .Unknown
+        .Wasm | .Elf32Mips => .Unknown
     }
 }
 

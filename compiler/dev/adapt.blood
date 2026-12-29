@@ -13,7 +13,7 @@ fn fixup_kind(kind: compiler.RelocKind) -> Fixup fails { Fallback } {
         .Plt32 => .Call32
         .Abs64 => .Abs64
         .GotPcRel => .Slot32
-        .Branch26 | .Jump26 | .Page21 | .PageOff12 => fail Fallback { reason: "non-x64 relocation" }
+        .Branch26 | .Jump26 | .Page21 | .PageOff12 | .Mips32 | .Mips26 | .MipsHi16 | .MipsLo16 => fail Fallback { reason: "non-x64 relocation" }
     }
 }
 

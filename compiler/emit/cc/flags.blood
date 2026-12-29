@@ -43,6 +43,7 @@ priv fn emit_cc_cpu_flag_for(target: str, cpu_override: str) -> Option<str> {
             .X86_64 => .Some("-march=$ov"),
             .Aarch64 => .Some("-mcpu=$ov"),
             .Wasm32 => .Some("-m$ov"),
+            .Mips32 => .Some("-march=$ov"),
         }
     }
     // Keep unsupported wasm spellings (e.g. wasm64) aligned with `cc_cross_arch_cpu_override_ok`.
@@ -152,15 +153,36 @@ priv fn cc_flag_is_target_bound(f: str) -> bool {
         || f == "-fPIC"
 }
 
+/// Mandatory stock-Clang flags for Sony PSP (Allegrex):
+/// `-march=mips2` avoids 3-operand `mul` (traps on Allegrex) and `EF_MIPS_ARCH_32R2` conflicts
+/// with `psp-ld`; `-mabi=32 -msingle-float -mfp32` enforces O32 single-precision COP1;
+/// `-mno-abicalls -fno-pic -G0` forbids PIC/GOT and `$gp`-relative small-data relocations.
+priv const PSP_CLANG_FLAGS: [str; 11] = [
+    "-march=mips2",
+    "-mabi=32",
+    "-msingle-float",
+    "-mfp32",
+    "-mno-abicalls",
+    "-fno-pic",
+    "-G0",
+    "-mno-check-zero-division",
+    "-femulated-tls",
+    "-mllvm",
+    "-enable-shrink-wrap=false",
+]
+
 /// The flags `p`'s OS and object format require of every `.ll` and C compile, in argv order:
-/// [[WINDOWS_UCRT_FLAG]] on Windows, [[REPRO_COMP_DIR_FLAGS]] on every resolved target, and
-/// [[COFF_ZERO_TIMESTAMP_FLAG]] on COFF. Probed and retargeted identities both read it, so they
-/// cannot disagree.
+/// [[WINDOWS_UCRT_FLAG]] on Windows, [[REPRO_COMP_DIR_FLAGS]] on every resolved target,
+/// [[COFF_ZERO_TIMESTAMP_FLAG]] on COFF, and [[PSP_CLANG_FLAGS]] on Sony PSP. Probed and
+/// retargeted identities both read it, so they cannot disagree.
 priv fn target_forward_flags(p: compiler.TargetProfile) -> Vec<str> {
     let out: Vec<str> = []
     if p.is_windows() { out.push(WINDOWS_UCRT_FLAG.clone()) }
     for f in REPRO_COMP_DIR_FLAGS { out.push(f.clone()) }
     if p.is_coff() { out.push(COFF_ZERO_TIMESTAMP_FLAG.clone()) }
+    if p.is_psp() {
+        for f in PSP_CLANG_FLAGS { out.push(f.clone()) }
+    }
     out
 }
 
@@ -192,7 +214,7 @@ priv fn emit_cc_cpu_flags(target: str, resolved: ResolvedCpu, mut out: Vec<str>)
                     out.push(if is_gen { "-march=x86-64" } else { "-march=$cpu" })
                 }
                 .Aarch64 => out.push(if is_none { "-mcpu=generic" } else { "-mcpu=$cpu" }),
-                .Wasm32 => return,
+                .Wasm32 | .Mips32 => return,
             }
             for feat: str in spec.features {
                 out.push("-Xclang")
@@ -263,7 +285,7 @@ pub fn cc_lto_mode_for(cc_path: str, target: str, requested: blood.drive_core.Lt
     if requested is blood.drive_core.LtoMode.Off || !blood.drive_core.link_cc_is_clang(cc_path) { return blood.drive_core.LtoMode.Off }
     let Option.Some { value: pt } = cc_target_resolved(target) else { return blood.drive_core.LtoMode.Off }
     match pt.obj_format() {
-        .Wasm | .MachO | .Coff => requested
+        .Wasm | .MachO | .Coff | .Elf32Mips => requested
         .Elf => if elf_lld is .Absent { .Off } else { requested }
     }
 }

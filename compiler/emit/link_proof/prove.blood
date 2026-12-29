@@ -211,7 +211,7 @@ priv fn lp_preflight(
     let lib_os: NativeLibOs = match parsed_target.obj_format() {
         .MachO => .Apple
         .Coff => .Windows
-        .Elf | .Wasm => .Elf
+        .Elf | .Elf32Mips | .Wasm => .Elf
     }
 
     let nplan_opt: Option<NativePlan> = if eff_spec.c_sources.len() > 0 {

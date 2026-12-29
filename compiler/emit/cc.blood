@@ -77,7 +77,7 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
     let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
     if cc_target_resolved(target) is Option.Some { value: pt } {
         for f in target_forward_flags(pt.profile()) { out.push(f.clone()) }
-        if pt.is_elf() { out.push("-fPIC") }
+        if pt.obj_format() is compiler.ObjFormat.Elf { out.push("-fPIC") }
     }
     out
 }

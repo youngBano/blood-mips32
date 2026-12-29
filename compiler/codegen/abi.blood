@@ -3,12 +3,16 @@
 namespace compiler;
 
 /// The C calling convention a target classifies foreign aggregates and slices under.
+/// `MipsO32` owns all MIPS32 O32 ABI rules (`$a0-$a3`, 16-byte caller arg home area, 8-byte `$sp`
+/// alignment, 64-bit even-register pair alignment, `$f12`/`$f14` leading floats, hidden `sret` in
+/// `$a0`, callee-saved `$s0-$s7`/`$f20-$f30`) with zero OS or entry-point logic.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum CAbi {
     Aapcs64,
     SysV64,
     Win64,
     Wasm32,
+    MipsO32,
 }
 
 /// The C ABI a target crosses calls under, projected directly from `TARGET_PROFILES`.
@@ -17,8 +21,10 @@ pub fn c_abi(t: LlvmTarget) -> CAbi {
     target_profile(t).c_abi
 }
 
-/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32, 8 bytes on 64-bit targets.
-pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 { PtrWidth.B32 } else { PtrWidth.B64 } }
+/// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32 and MipsO32, 8 bytes on 64-bit targets.
+pub fn c_abi_ptr(a: CAbi) -> PtrWidth {
+    if a is CAbi.Wasm32 || a is CAbi.MipsO32 { PtrWidth.B32 } else { PtrWidth.B64 }
+}
 
 /// The ABI's name, for a refusal that says which convention was asked for.
 pub fn c_abi_name(a: CAbi) -> str {
@@ -27,6 +33,7 @@ pub fn c_abi_name(a: CAbi) -> str {
         CAbi.SysV64 => "SysV64"
         CAbi.Win64 => "Win64"
         CAbi.Wasm32 => "Wasm32"
+        CAbi.MipsO32 => "MipsO32"
     }
 }
 
