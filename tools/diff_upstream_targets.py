@@ -42,6 +42,7 @@ ALLOWLISTED_UPSTREAM_TESTS: Set[str] = {
     "compiler/emit/dev_routes_tests.blood",
     "compiler/ir/intrinsics_tests.blood",
     "compiler/link/op_operands_tests.blood",
+    "compiler/llvm/target_profile_tests.blood",
     "compiler/resolve/items_tests.blood",
 }
 
@@ -151,6 +152,7 @@ pub fn diff_probe_entry(x: i32, f: f32, d: f64) -> i64 {
     let bx = std.i32.black_box(x)
     let bf = std.f32.black_box(f)
     let bd = std.f64.black_box(d)
+    std.sync.fence(std.sync.Ordering.SeqCst)
     let base = DEFAULT_PAIR.a + DEFAULT_PAIR.b
     let opt: ProbeOpt<i32> = if bx > 0 { ProbeOpt.Some(bx + base) } else { ProbeOpt.None }
     let v = unwrap_or(opt, base)
@@ -324,21 +326,43 @@ def run_suite(
         }
 
     tests: Dict[str, Dict[str, str]] = {}
+    parsed_counts = {"PASS": 0, "FAIL": 0, "SKIP": 0, "REFUSED": 0}
     for ch in payload.get("choices") or []:
         rel_path = str(ch.get("path") or "").replace("\\", "/")
         name = str(ch.get("name") or "")
         key = f"{rel_path}::{name}"
         status, detail = normalize_test_status(ch)
+        parsed_counts[status] = parsed_counts.get(status, 0) + 1
         tests[key] = {"path": rel_path, "name": name, "status": status, "detail": detail}
+
+    top_refusals = payload.get("refusals") or []
+    summary_passed = int(payload.get("passed", 0))
+    summary_failed = int(payload.get("failed", 0))
+    summary_skipped = int(payload.get("skipped", 0))
+    summary_refused = int(payload.get("refused", 0))
+
+    # Cross-check parsed counts against JSON summary counters and top-level refusals.
+    counter_mismatch: List[str] = []
+    if parsed_counts["PASS"] != summary_passed:
+        counter_mismatch.append(f"PASS parsed={parsed_counts['PASS']} vs summary={summary_passed}")
+    if parsed_counts["FAIL"] != summary_failed:
+        counter_mismatch.append(f"FAIL parsed={parsed_counts['FAIL']} vs summary={summary_failed}")
+    if parsed_counts["SKIP"] != summary_skipped:
+        counter_mismatch.append(f"SKIP parsed={parsed_counts['SKIP']} vs summary={summary_skipped}")
+    if parsed_counts["REFUSED"] + len(top_refusals) < summary_refused:
+        counter_mismatch.append(
+            f"REFUSED parsed={parsed_counts['REFUSED']}+top={len(top_refusals)} vs summary={summary_refused}"
+        )
 
     return {
         "exit_code": proc.returncode,
         "elapsed_s": elapsed,
-        "passed": payload.get("passed", 0),
-        "failed": payload.get("failed", 0),
-        "skipped": payload.get("skipped", 0),
-        "refused": payload.get("refused", 0),
-        "refusals": payload.get("refusals") or [],
+        "passed": summary_passed,
+        "failed": summary_failed,
+        "skipped": summary_skipped,
+        "refused": summary_refused,
+        "refusals": top_refusals,
+        "counter_mismatch": "; ".join(counter_mismatch),
         "tests": tests,
     }
 
@@ -372,12 +396,16 @@ def diff_suite_results(
     missing: List[Dict[str, str]] = []
     fork_only_fails: List[Dict[str, str]] = []
 
-    if up.get("parse_error") or fk.get("parse_error"):
+    if up.get("parse_error") or fk.get("parse_error") or up.get("counter_mismatch") or fk.get("counter_mismatch"):
         counts["FORK_REGRESSION"] += 1
         regressions.append(
             {
                 "key": f"{suite_name}::<runner>",
-                "detail": f"up_err={up.get('parse_error')} fk_err={fk.get('parse_error')} fk_stderr={fk.get('stderr', '')}",
+                "detail": (
+                    f"up_err={up.get('parse_error')} fk_err={fk.get('parse_error')} "
+                    f"up_mismatch={up.get('counter_mismatch')} fk_mismatch={fk.get('counter_mismatch')} "
+                    f"fk_stderr={fk.get('stderr', '')}"
+                ),
             }
         )
         return {
@@ -391,6 +419,18 @@ def diff_suite_results(
             "up_s": up.get("elapsed_s", 0),
             "fk_s": fk.get("elapsed_s", 0),
         }
+
+    # Check top-level refusals (e.g. module-level parse/check refusal preventing tests from running).
+    up_top_ref = up.get("refusals") or []
+    fk_top_ref = fk.get("refusals") or []
+    if len(fk_top_ref) > len(up_top_ref):
+        counts["FORK_REGRESSION"] += 1
+        regressions.append(
+            {
+                "key": f"{suite_name}::<top-level-refusal>",
+                "detail": f"fork had {len(fk_top_ref)} top-level refusals vs upstream {len(up_top_ref)}: {fk_top_ref[:3]}",
+            }
+        )
 
     matched_fk_keys: Set[str] = set()
     # Build lookup by (path, norm_digits(name)) for allowlisted additive tests.
@@ -433,8 +473,15 @@ def diff_suite_results(
             counts["FORK_REGRESSION"] += 1
             regressions.append({"key": key, "status": fk_st, "detail": fk_item["detail"]})
         elif up_st in ("FAIL", "REFUSED") and fk_st in ("FAIL", "REFUSED"):
-            counts["PREEXISTING_UPSTREAM"] += 1
-            preexisting.append({"key": key, "up_detail": up_item["detail"], "fk_detail": fk_item["detail"]})
+            if up_st == fk_st:
+                counts["PREEXISTING_UPSTREAM"] += 1
+                preexisting.append({"key": key, "up_detail": up_item["detail"], "fk_detail": fk_item["detail"]})
+            else:
+                # Require exact status match so FAIL -> REFUSED (or REFUSED -> FAIL) is caught as a regression.
+                counts["FORK_REGRESSION"] += 1
+                regressions.append(
+                    {"key": key, "status": f"{up_st}->{fk_st}", "detail": fk_item["detail"]}
+                )
         elif up_st in ("FAIL", "REFUSED") and fk_st == "PASS":
             counts["FORK_FIXED"] += 1
         elif up_st == "SKIP" and fk_st == "PASS":
@@ -485,7 +532,7 @@ def run_cross_target_ir_diff(
     lines: List[str] = ["=== Cross-Target LLVM IR Differential Check (x86_64 / aarch64 / wasm32) ==="]
     all_ok = True
 
-    with tempfile.TemporaryDirectory(prefix="blood_diff_ir_") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="blood_diff_ir_", ignore_cleanup_errors=True) as tmp_str:
         tmp = Path(tmp_str)
         pkg_dir = tmp / "probe"
         pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -544,6 +591,10 @@ def run_cross_target_ir_diff(
             up_files = {p.relative_to(up_out).as_posix(): p for p in sorted(up_out.rglob("*.ll"))}
             fk_files = {p.relative_to(fk_out).as_posix(): p for p in sorted(fk_out.rglob("*.ll"))}
             all_names = sorted(set(up_files.keys()) | set(fk_files.keys()))
+            if len(all_names) == 0:
+                all_ok = False
+                lines.append(f"  FAIL  {triple}: 0 .ll shards emitted (silent empty-output failure)")
+                continue
             drifts: List[str] = []
             for rel in all_names:
                 if rel not in up_files:
@@ -573,6 +624,82 @@ def run_cross_target_ir_diff(
                 lines.extend(f"        {d}" if not d.startswith("        ") else d for d in drifts[:40])
             else:
                 lines.append(f"  PASS  {triple}: {len(all_names)} .ll shard(s) 100% byte-identical")
+
+            # Also diff --emit cdylib --emit-header <hdr> C header across x86_64/aarch64/wasm32.
+            hdr_results: Dict[str, Tuple[int, str, Path]] = {}
+            for label, repo, comp, suffix in [
+                ("upstream", upstream_repo, up_compiler, "up"),
+                ("fork", fork_repo, fk_compiler, "fk"),
+            ]:
+                env = dict(base_env)
+                std_store = repo / ".bootstrap" / "std-store"
+                if std_store.is_dir():
+                    env["BLOOD_STD_STORE"] = str(std_store)
+                hdr_dir = tmp / suffix
+                hdr_dir.mkdir(parents=True, exist_ok=True)
+                hdr_path = hdr_dir / f"{triple}.h"
+                out_lib = hdr_dir / f"cdylib_{triple}.a"
+                db_cdylib = tmp / f"{suffix}_cdylib_db_{triple}"
+                proc = subprocess.run(
+                    [
+                        str(comp),
+                        "build",
+                        "diff_probe",
+                        "--target",
+                        triple,
+                        "--emit",
+                        "staticlib",
+                        "--emit-header",
+                        str(hdr_path),
+                        "-o",
+                        str(out_lib),
+                        "--db",
+                        str(db_cdylib),
+                    ],
+                    cwd=str(pkg_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                hdr_results[label] = (proc.returncode, (proc.stdout + "\n" + proc.stderr).strip(), hdr_path)
+
+            up_hrc, up_hlog, up_hdr = hdr_results["upstream"]
+            fk_hrc, fk_hlog, fk_hdr = hdr_results["fork"]
+            if triple.startswith("wasm32") and up_hrc != 0 and fk_hrc == up_hrc and up_hlog == fk_hlog:
+                lines.append(f"  PASS  {triple} staticlib header refusal: 100% identical upstream/fork refusal")
+            elif up_hrc != 0 or fk_hrc != 0 or not up_hdr.is_file() or not fk_hdr.is_file():
+                all_ok = False
+                lines.append(
+                    f"  FAIL  {triple} cdylib header: up_rc={up_hrc} (exists={up_hdr.is_file()}), "
+                    f"fk_rc={fk_hrc} (exists={fk_hdr.is_file()})"
+                )
+                if up_hrc != 0:
+                    lines.append(f"        upstream: {up_hlog[:300]}")
+                if fk_hrc != 0:
+                    lines.append(f"        fork:     {fk_hlog[:300]}")
+            else:
+                up_htxt = normalize_ll(up_hdr.read_text(encoding="utf-8", errors="replace"), tmp_str)
+                fk_htxt = normalize_ll(fk_hdr.read_text(encoding="utf-8", errors="replace"), tmp_str)
+                if not up_htxt.strip():
+                    all_ok = False
+                    lines.append(f"  FAIL  {triple} cdylib header: empty .h emitted")
+                elif up_htxt != fk_htxt:
+                    all_ok = False
+                    hdiff = list(
+                        difflib.unified_diff(
+                            up_htxt.splitlines(),
+                            fk_htxt.splitlines(),
+                            fromfile=f"upstream/{triple}.h",
+                            tofile=f"fork/{triple}.h",
+                            n=2,
+                        )
+                    )
+                    lines.append(f"  DRIFT {triple} cdylib header ({len(hdiff)} diff lines):")
+                    lines.extend(f"        {dl}" for dl in hdiff[:30])
+                else:
+                    lines.append(f"  PASS  {triple} cdylib header: 100% byte-identical ({len(up_htxt.splitlines())} lines)")
 
     return all_ok, lines
 

@@ -38,6 +38,7 @@ ALLOWLISTED_UPSTREAM_TESTS: Set[str] = {
     "compiler/emit/dev_routes_tests.blood",
     "compiler/ir/intrinsics_tests.blood",
     "compiler/link/op_operands_tests.blood",
+    "compiler/llvm/target_profile_tests.blood",
     "compiler/resolve/items_tests.blood",
 }
 
@@ -162,42 +163,105 @@ def run_git(repo: Path, args: List[str]) -> str:
     return proc.stdout
 
 
-def extract_enum_variants(source: str, enum_name: str) -> List[str]:
-    """Extract top-level variant names of `pub enum <enum_name> { ... }` in source order."""
+def extract_enum_variant_defs(source: str, enum_name: str) -> List[Tuple[str, str]]:
+    """Extract (variant_name, normalized_full_definition) for every top-level variant in `pub enum <enum_name>`."""
     m = re.search(rf"pub\s+enum\s+{re.escape(enum_name)}\s*\{{", source)
     if not m:
         raise RuntimeError(f"enum {enum_name} not found")
     pos = m.end()
     depth = 1
-    body_chars: List[str] = []
+    buf: List[str] = []
+    entries: List[str] = []
+    in_line_comment = False
     while pos < len(source) and depth > 0:
         ch = source[pos]
+        nxt = source[pos + 1] if pos + 1 < len(source) else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                buf.append(" ")
+            pos += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            pos += 2
+            continue
         if ch == "{":
             depth += 1
+            buf.append(ch)
         elif ch == "}":
             depth -= 1
             if depth == 0:
                 break
-        if depth == 1:
-            body_chars.append(ch)
+            buf.append(ch)
+        elif ch == "," and depth == 1:
+            entries.append("".join(buf))
+            buf = []
         else:
-            # Replace nested struct payload braces with spaces so only top-level variants remain.
-            body_chars.append(" ")
+            buf.append(ch)
         pos += 1
-    body = "".join(body_chars)
-    # Strip line comments.
-    body = re.sub(r"//[^\n]*", "", body)
-    variants: List[str] = []
-    for raw in body.split(","):
-        tok = raw.strip()
+    if buf:
+        entries.append("".join(buf))
+
+    variants: List[Tuple[str, str]] = []
+    for raw in entries:
+        tok = re.sub(r"\s+", " ", raw).strip()
         if not tok:
             continue
-        # Strip leading attributes if any.
-        tok = re.sub(r"@\w+(?:\([^)]*\))?\s*", "", tok).strip()
-        vm = re.match(r"([A-Z][A-Za-z0-9_]*)", tok)
+        tok_no_attr = re.sub(r"@\w+(?:\([^)]*\))?\s*", "", tok).strip()
+        vm = re.match(r"([A-Z][A-Za-z0-9_]*)", tok_no_attr)
         if vm:
-            variants.append(vm.group(1))
+            variants.append((vm.group(1), tok_no_attr))
     return variants
+
+
+def extract_intrinsic_rows(source: str) -> List[str]:
+    """Extract normalized `Row { ... }` entries from `pub const ROWS` in intrinsics.blood."""
+    m = re.search(r"pub\s+const\s+ROWS\s*:[^=]*=\s*\[", source)
+    if not m:
+        raise RuntimeError("pub const ROWS not found in intrinsics.blood")
+    pos = m.end()
+    depth = 1
+    rows: List[str] = []
+    in_line_comment = False
+    cur: List[str] = []
+    brace_depth = 0
+    while pos < len(source) and depth > 0:
+        ch = source[pos]
+        nxt = source[pos + 1] if pos + 1 < len(source) else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            pos += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            pos += 2
+            continue
+        if ch == "[" and brace_depth == 0:
+            depth += 1
+        elif ch == "]" and brace_depth == 0:
+            depth -= 1
+            if depth == 0:
+                break
+        if ch == "{":
+            brace_depth += 1
+            cur.append(ch)
+        elif ch == "}":
+            brace_depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 1 and brace_depth == 0:
+            entry = re.sub(r"\s+", " ", "".join(cur)).strip()
+            if entry:
+                rows.append(entry)
+            cur = []
+        else:
+            cur.append(ch)
+        pos += 1
+    tail = re.sub(r"\s+", " ", "".join(cur)).strip()
+    if tail:
+        rows.append(tail)
+    return rows
 
 
 def is_mips_or_psp_path(path: str) -> bool:
@@ -205,15 +269,22 @@ def is_mips_or_psp_path(path: str) -> bool:
     return (
         "mips" in p
         or "psp" in p
+        or p.startswith("compiler/emit/dev_mips32/")
         or p == "fork_changes.md"
         or p == "tools/audit_upstream_integrity.py"
         or p == "tools/diff_upstream_targets.py"
         or p == "tools/verify_sprint_a.py"
+        or p == "tools/verify_mips32_torture.py"
+        or p == "tools/verify_mips32_isa_oracle.py"
     )
 
 
 def is_upstream_test_path(path: str) -> bool:
-    if path == "compiler/asm/mips32_tests.blood" or path.startswith("tests/psp/"):
+    if (
+        path.startswith("tests/psp/")
+        or path.startswith("compiler/emit/dev_mips32/")
+        or "mips32" in path.lower()
+    ):
         return False
     return path.endswith("_tests.blood") or path.startswith("tests/")
 
@@ -229,45 +300,75 @@ def check_upstream_tests(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
         if len(parts) >= 3:
             numstat[parts[2]] = (parts[0], parts[1])
 
-    altered_tests: List[str] = []
+    altered_tests: List[Tuple[str, str]] = []
     for row in name_status:
         parts = row.split("\t")
         if len(parts) < 2:
             continue
-        status, path = parts[0], parts[-1]
-        if status.startswith("M") and is_upstream_test_path(path):
-            altered_tests.append(path)
+        status = parts[0]
+        paths = parts[1:]
+        # Catch M, D, and R (deleted or renamed upstream tests are hard failures).
+        if status.startswith(("M", "D", "R")):
+            for p in paths:
+                if is_upstream_test_path(p):
+                    altered_tests.append((status, p))
+                    break
 
-    for path in sorted(altered_tests):
+    for status, path in sorted(altered_tests, key=lambda x: x[1]):
         ins, dels = numstat.get(path, ("?", "?"))
-        diff_txt = run_git(repo, ["diff", "-U3", merge_base, "--", path])
-        in_allowlist = path in ALLOWLISTED_UPSTREAM_TESTS
         problems: List[str] = []
-        if not in_allowlist:
-            problems.append("NOT in allowlist")
-        # Check no `test "..."` declaration was deleted (unless renamed purely for count update like 182->191 or 20->24).
-        deleted_tests = re.findall(r'^-\s*test\s+"([^"]+)"', diff_txt, re.MULTILINE)
-        added_tests = re.findall(r'^\+\s*test\s+"([^"]+)"', diff_txt, re.MULTILINE)
-        for dt in deleted_tests:
-            # Allow strictly count-only title updates (e.g. 182->191, 20->24) where an added test matches after normalizing digits.
-            norm_dt = re.sub(r"\d+", "<N>", dt)
-            if not any(re.sub(r"\d+", "<N>", at) == norm_dt for at in added_tests):
-                problems.append(f"deleted test: {dt}")
-        # Check intrinsic wire digest untouched in cfg_tests.blood.
-        if path == "compiler/cfg/cfg_tests.blood":
-            cur_text = (repo / path).read_text(encoding="utf-8", errors="replace")
-            if INTRINSIC_WIRE_DIGEST_V1 not in cur_text:
-                problems.append("missing historical 0..181 intrinsic BLAKE3 wire digest")
-        # Check no existing lo_case / BirOp fixture lines were deleted.
-        if path in ("compiler/bir/local_operands_tests.blood", "compiler/link/op_operands_tests.blood"):
-            for dline in diff_txt.splitlines():
-                if dline.startswith("-") and not dline.startswith("---"):
-                    if "lo_case(" in dline or "lo_place_case(" in dline:
-                        problems.append(f"deleted fixture: {dline.strip()}")
+        if status.startswith("D"):
+            problems.append("DELETED upstream test file")
+        elif status.startswith("R"):
+            problems.append(f"RENAMED upstream test file ({status})")
+        else:
+            diff_txt = run_git(repo, ["diff", "-U3", merge_base, "--", path])
+            in_allowlist = path in ALLOWLISTED_UPSTREAM_TESTS
+            if not in_allowlist:
+                problems.append("NOT in allowlist")
+            # Check no `test "..."` declaration was deleted (unless renamed purely for count update).
+            deleted_tests = re.findall(r'^-\s*test\s+"([^"]+)"', diff_txt, re.MULTILINE)
+            added_tests = re.findall(r'^\+\s*test\s+"([^"]+)"', diff_txt, re.MULTILINE)
+            for dt in deleted_tests:
+                norm_dt = re.sub(r"\d+", "<N>", dt)
+                if not any(re.sub(r"\d+", "<N>", at) == norm_dt for at in added_tests):
+                    problems.append(f"deleted test: {dt}")
+            # Flag any deleted/modified `assert ` line in allowlisted upstream tests except explicit count-only
+            # or additive freestanding-target updates.
+            deleted_asserts = re.findall(r'^-\s*(assert\b.*)$', diff_txt, re.MULTILINE)
+            added_asserts = re.findall(r'^\+\s*(assert\b.*)$', diff_txt, re.MULTILINE)
+            for da in deleted_asserts:
+                norm_da = re.sub(r"\d+", "<N>", da.strip())
+                is_count_only = any(re.sub(r"\d+", "<N>", aa.strip()) == norm_da for aa in added_asserts)
+                is_additive_freestanding = (
+                    (
+                        path == "compiler/llvm/target_profile_tests.blood"
+                        and da.strip() == "assert p.is_freestanding() == (p.target is LlvmTarget.Wasm32Unknown)"
+                        and any("Wasm32Unknown || p.target is LlvmTarget.MipselNone" in aa for aa in added_asserts)
+                    )
+                    or (
+                        path == "compiler/codegen/codegen_tests.blood"
+                        and "ObjFormat.Wasm" in da
+                        and any("ObjFormat.Elf32Mips" in aa for aa in added_asserts)
+                    )
+                )
+                if not is_count_only and not is_additive_freestanding:
+                    problems.append(f"modified/deleted assert: {da.strip()[:80]}")
+            # Check intrinsic wire digest untouched in cfg_tests.blood.
+            if path == "compiler/cfg/cfg_tests.blood":
+                cur_text = (repo / path).read_text(encoding="utf-8", errors="replace")
+                if INTRINSIC_WIRE_DIGEST_V1 not in cur_text:
+                    problems.append("missing historical 0..181 intrinsic BLAKE3 wire digest")
+            # Check no existing lo_case / BirOp fixture lines were deleted.
+            if path in ("compiler/bir/local_operands_tests.blood", "compiler/link/op_operands_tests.blood"):
+                for dline in diff_txt.splitlines():
+                    if dline.startswith("-") and not dline.startswith("---"):
+                        if "lo_case(" in dline or "lo_place_case(" in dline:
+                            problems.append(f"deleted fixture: {dline.strip()}")
 
         if problems:
             ok = False
-            lines.append(f"  FAIL  {path} (+{ins}/-{dels}): {'; '.join(problems)}")
+            lines.append(f"  FAIL  {path} ({status}, +{ins}/-{dels}): {'; '.join(problems)}")
         else:
             lines.append(f"  PASS  {path} (+{ins}/-{dels}) [ALLOWLISTED ADDITIVE]")
 
@@ -276,7 +377,7 @@ def check_upstream_tests(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
 
 
 def check_wire_tables(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
-    lines: List[str] = ["[2/4] Append-Only Wire-Tag Guard"]
+    lines: List[str] = ["[2/4] Append-Only Wire-Tag Guard (Full Payloads & Rows)"]
     ok = True
 
     for rel_path, enum_name in [
@@ -285,8 +386,8 @@ def check_wire_tables(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
     ]:
         base_src = run_git(repo, ["show", f"{merge_base}:{rel_path}"])
         cur_src = (repo / rel_path).read_text(encoding="utf-8", errors="replace")
-        base_vars = extract_enum_variants(base_src, enum_name)
-        cur_vars = extract_enum_variants(cur_src, enum_name)
+        base_vars = extract_enum_variant_defs(base_src, enum_name)
+        cur_vars = extract_enum_variant_defs(cur_src, enum_name)
 
         if len(cur_vars) < len(base_vars):
             ok = False
@@ -296,21 +397,45 @@ def check_wire_tables(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
             continue
 
         mismatch = None
-        for idx, bv in enumerate(base_vars):
-            if cur_vars[idx] != bv:
-                mismatch = (idx, bv, cur_vars[idx])
+        for idx, (bname, bdef) in enumerate(base_vars):
+            cname, cdef = cur_vars[idx]
+            if cname != bname or cdef != bdef:
+                mismatch = (idx, bdef, cdef)
                 break
         if mismatch is not None:
             ok = False
-            idx, bv, cv = mismatch
+            idx, bdef, cdef = mismatch
             lines.append(
-                f"  FAIL  {enum_name}[{idx}]: upstream={bv}, current={cv} (mid-table mutation!)"
+                f"  FAIL  {enum_name}[{idx}] payload/order drift: upstream={bdef[:80]} vs current={cdef[:80]}"
             )
         else:
-            appended = cur_vars[len(base_vars) :]
+            appended = [n for n, _ in cur_vars[len(base_vars) :]]
             lines.append(
-                f"  PASS  {enum_name}: 0..{len(base_vars) - 1} identical ({len(base_vars)} upstream); "
+                f"  PASS  {enum_name}: 0..{len(base_vars) - 1} payload-identical ({len(base_vars)} upstream); "
                 f"appended {len(appended)}: {', '.join(appended) if appended else '(none)'}"
+            )
+
+    # Also verify full `pub const ROWS` entries 0..181 in compiler/ir/intrinsics.blood.
+    base_intr = run_git(repo, ["show", f"{merge_base}:compiler/ir/intrinsics.blood"])
+    cur_intr = (repo / "compiler/ir/intrinsics.blood").read_text(encoding="utf-8", errors="replace")
+    base_rows = extract_intrinsic_rows(base_intr)
+    cur_rows = extract_intrinsic_rows(cur_intr)
+    if len(cur_rows) < len(base_rows):
+        ok = False
+        lines.append(f"  FAIL  IntrinsicId ROWS shrunk: {len(base_rows)} -> {len(cur_rows)}")
+    else:
+        row_mismatch = None
+        for idx, br in enumerate(base_rows):
+            if cur_rows[idx] != br:
+                row_mismatch = (idx, br, cur_rows[idx])
+                break
+        if row_mismatch is not None:
+            ok = False
+            idx, br, cr = row_mismatch
+            lines.append(f"  FAIL  ROWS[{idx}] mutated: upstream={br[:80]} vs current={cr[:80]}")
+        else:
+            lines.append(
+                f"  PASS  IntrinsicId ROWS: 0..{len(base_rows) - 1} row-identical ({len(cur_rows) - len(base_rows)} appended)"
             )
     return ok, lines
 
@@ -319,27 +444,31 @@ def check_static_leaks(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
     lines: List[str] = ["[3/4] Bidirectional Static Leak & Predicate Hygiene Guard"]
     ok = True
 
-    # 3a. Forward: ASM_PSP_LEAK_HITS (0 in mips32/lower_mips32/obj_elf32_mips)
-    asm_mips_files = [
-        "compiler/asm/mips32.blood",
-        "compiler/asm/lower_mips32.blood",
-        "compiler/asm/obj_elf32_mips.blood",
-    ]
+    # 3a. Forward: ASM_PSP_LEAK_HITS (0 across ALL of compiler/asm/** and compiler/codegen/**,
+    #     excluding only the target registry target_profile*.blood and c_ffi.blood's TargetOsKind enum arm).
     psp_re = re.compile(r"Psp|psp|0x10841001|blood_psp_entry|Deltarune|gm_rt|(?<!mars)hal_")
     asm_psp_hits: List[str] = []
-    for rel in asm_mips_files:
-        p = repo / rel
-        if not p.exists():
-            continue
-        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if psp_re.search(line):
-                asm_psp_hits.append(f"{rel}:{lineno}: {line.strip()}")
+    for scan_dir in ("compiler/asm", "compiler/codegen"):
+        for p in sorted((repo / scan_dir).rglob("*.blood")):
+            rel = p.relative_to(repo).as_posix()
+            if rel in (
+                "compiler/asm/mips32_tests.blood",
+                "compiler/codegen/target_profile.blood",
+                "compiler/codegen/target_profile_tests.blood",
+                "compiler/codegen/mips32_codegen_tests.blood",
+            ):
+                continue
+            for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if rel == "compiler/codegen/c_ffi.blood" and ".PspUser | .PspKernel =>" in line:
+                    continue
+                if psp_re.search(line):
+                    asm_psp_hits.append(f"{rel}:{lineno}: {line.strip()}")
     if asm_psp_hits:
         ok = False
         lines.append(f"  FAIL  ASM_PSP_LEAK_HITS={len(asm_psp_hits)}")
         lines.extend(f"        {h}" for h in asm_psp_hits[:10])
     else:
-        lines.append("  PASS  ASM_PSP_LEAK_HITS=0")
+        lines.append("  PASS  ASM_PSP_LEAK_HITS=0 (all compiler/asm/** + compiler/codegen/**)")
 
     # 3b. Forward: L2_LEAK_HITS (0 across compiler/ and std/)
     l2_re = re.compile(r"sceDisplay|sceGe|sceCtrl|UtilsForUser|psp_term|libpspdebug|pack-pbp|mksfoex")
@@ -357,13 +486,11 @@ def check_static_leaks(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
     else:
         lines.append("  PASS  L2_LEAK_HITS=0")
 
-    # 3c. Forward: F13_HITS (0 in compiler/asm/mips32.blood and lower_mips32.blood)
+    # 3c. Forward: F13_HITS (0 across ALL of compiler/asm/**)
     f13_re = re.compile(r"\$f13|\bf13\b")
     f13_hits: List[str] = []
-    for rel in ("compiler/asm/mips32.blood", "compiler/asm/lower_mips32.blood"):
-        p = repo / rel
-        if not p.exists():
-            continue
+    for p in sorted((repo / "compiler/asm").rglob("*.blood")):
+        rel = p.relative_to(repo).as_posix()
         for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if f13_re.search(line):
                 f13_hits.append(f"{rel}:{lineno}: {line.strip()}")
@@ -372,7 +499,7 @@ def check_static_leaks(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
         lines.append(f"  FAIL  F13_HITS={len(f13_hits)}")
         lines.extend(f"        {h}" for h in f13_hits[:10])
     else:
-        lines.append("  PASS  F13_HITS=0")
+        lines.append("  PASS  F13_HITS=0 (all compiler/asm/**)")
 
     # 3d. Forward: HARDCODED_PATH_HITS (0 across all fork-modified/added/untracked files vs merge-base)
     hc_re = re.compile(r"C:\\Users\\lenovo|C:/Users/lenovo|C:\\msys64|C:/msys64", re.IGNORECASE)
@@ -400,35 +527,45 @@ def check_static_leaks(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
     else:
         lines.append("  PASS  HARDCODED_PATH_HITS=0")
 
-    # 3e. Reverse: 0 MIPS/Allegrex/PSP hits in x64/arm64/obj_coff files;
-    #     and 0 Psp/Allegrex/Elf32Mips/MipsO32 hits in obj_elf64/obj_macho64/wasm_math.
+    # 3e. Reverse: recursive scan across compiler/asm/**, compiler/llvm/**, compiler/emit/**
+    #     for x64/arm64/wasm/obj_elf64/obj_macho/obj_coff files.
     strict_rev_re = re.compile(r"Mips|mips|Allegrex|allegrex|Psp|psp|Elf32Mips|MipsO32")
-    strict_rev_files: List[Path] = []
-    for pat in ("x64*", "arm64*", "obj_coff*"):
-        strict_rev_files.extend(sorted((repo / "compiler/asm").glob(pat)))
-    rev_strict_hits: List[str] = []
-    for p in strict_rev_files:
-        if not p.is_file():
-            continue
-        rel = p.relative_to(repo).as_posix()
-        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if strict_rev_re.search(line):
-                rev_strict_hits.append(f"{rel}:{lineno}: {line.strip()}")
-
-    enum_bridge_re = re.compile(r"Allegrex|allegrex|Psp|psp|Elf32Mips|MipsO32")
-    bridge_files = [
+    other_target_name_re = re.compile(r"(?:^|/)(?:x64|arm64|wasm|obj_elf64|obj_macho|obj_coff)", re.IGNORECASE)
+    bridge_files = {
         "compiler/asm/obj_elf64.blood",
+        "compiler/asm/obj_elf64_tests.blood",
         "compiler/asm/obj_macho64.blood",
         "compiler/llvm/runtime/wasm_math.blood",
-    ]
+    }
+    enum_bridge_re = re.compile(r"Allegrex|allegrex|Psp|psp|Elf32Mips|MipsO32")
+    rev_strict_hits: List[str] = []
     rev_bridge_hits: List[str] = []
-    for rel in bridge_files:
-        p = repo / rel
-        if not p.is_file():
-            continue
-        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if enum_bridge_re.search(line):
-                rev_bridge_hits.append(f"{rel}:{lineno}: {line.strip()}")
+    for root_dir in ("compiler/asm", "compiler/llvm", "compiler/emit"):
+        for p in sorted((repo / root_dir).rglob("*.blood")):
+            rel = p.relative_to(repo).as_posix()
+            if not other_target_name_re.search(rel):
+                continue
+            text_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            if rel in bridge_files:
+                for lineno, line in enumerate(text_lines, 1):
+                    if enum_bridge_re.search(line):
+                        rev_bridge_hits.append(f"{rel}:{lineno}: {line.strip()}")
+                    elif strict_rev_re.search(line):
+                        # Only exhaustive match arms or shared ObjTarget/RelocKind enum definitions may mention Mips*.
+                        is_shared_enum = (
+                            rel == "compiler/asm/obj_elf64.blood"
+                            and (
+                                "pub enum ObjTarget" in line
+                                or "pub enum RelocKind" in line
+                                or line.lstrip().startswith("///")
+                            )
+                        )
+                        if "=>" not in line and "|" not in line and not is_shared_enum:
+                            rev_bridge_hits.append(f"{rel}:{lineno} (non-arm): {line.strip()}")
+            else:
+                for lineno, line in enumerate(text_lines, 1):
+                    if strict_rev_re.search(line):
+                        rev_strict_hits.append(f"{rel}:{lineno}: {line.strip()}")
 
     if rev_strict_hits or rev_bridge_hits:
         ok = False
@@ -438,7 +575,7 @@ def check_static_leaks(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
         lines.extend(f"        {h}" for h in (rev_strict_hits + rev_bridge_hits)[:10])
     else:
         lines.append(
-            "  PASS  REVERSE_LEAK_HITS=0 (x64/arm64/obj_coff strictly 0; obj_elf64/obj_macho64/wasm_math enum-arms only)"
+            "  PASS  REVERSE_LEAK_HITS=0 (recursive x64/arm64/wasm/obj_elf64/obj_macho/obj_coff scan)"
         )
 
     # 3f. Predicate hygiene: 0 `!.*is_psp` or `!.*is_mips` in non-test compiler/ files.
@@ -471,14 +608,15 @@ def check_shared_files(repo: Path, merge_base: str) -> Tuple[bool, List[str]]:
         parts = row.split("\t")
         if len(parts) < 2:
             continue
-        status, path = parts[0], parts[-1]
-        if not status.startswith("M"):
+        status = parts[0]
+        path = parts[-1]
+        if not status.startswith(("M", "D", "R")):
             continue
         if is_mips_or_psp_path(path) or is_upstream_test_path(path):
             continue
         modified_shared.append(path)
-        if path not in ALLOWLISTED_SHARED_FILES:
-            unreviewed.append(path)
+        if status.startswith(("D", "R")) or path not in ALLOWLISTED_SHARED_FILES:
+            unreviewed.append(f"{status} {path}")
 
     if unreviewed:
         ok = False
