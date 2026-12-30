@@ -511,6 +511,7 @@ test "malformed raw header lines with bare CR/LF or NUL do not suppress valid he
         "Vary: Accept-Encoding, bad\nvalue\r\n",
         "Vary: Accept-Encoding, bad\rvalue\r\n",
         "Vary: *\0\r\n",
+        "Vary: *, bad\0value\r\n",
     ] {
         let res = Response { status: 200, content_type: "text/plain", headers: bad.clone(), body: .Empty }
             .with_vary("Accept-Encoding")
@@ -518,7 +519,7 @@ test "malformed raw header lines with bare CR/LF or NUL do not suppress valid he
         write_response(mut tx, res, empty_date, false, .Full)
         let wire = std.text.from_utf8_lossy(tx.view_of())
         assert wire.contains("Vary: Accept-Encoding\r\n")
-        assert !wire.contains("bad")
+        assert !wire.contains("bad") && !wire.contains("*") && !wire.contains("\0")
     }
 
     // Lookup skips malformed lines to find later valid ones; `with_header` and `with_vary("*")`
