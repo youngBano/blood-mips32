@@ -388,3 +388,152 @@ test "mips32 o32 by-value struct arg word packing and sret" {
     }
     assert saw_a1 && saw_a2 && saw_a3
 }
+
+test "mips32 allegrex-none and AllegrexMe profiles have exact features and zero PRX" {
+    let .Some(an_short) = target_from_name_or_triple("allegrex-none") else { assert false; return }
+    let .Some(an_triple) = target_from_name_or_triple("mipsel-allegrex-none") else { assert false; return }
+    assert an_short == an_triple
+    assert an_short.llvm_target() is LlvmTarget.MipselAllegrexNone
+    let prof = an_short.profile()
+    assert prof.arch is TargetArch.Mips32
+    assert prof.os is TargetOsKind.None
+    assert prof.obj_format is ObjFormat.Elf32Mips
+    assert !prof.is_psp()
+    assert prof.is_freestanding()
+    assert prof.allows_privileged_mips()
+    let f_al = prof.mips_features()
+    assert f_al.cpu is MipsCpu.Allegrex
+    assert !f_al.has_3op_mul && f_al.single_float_only && f_al.has_allegrex_ext && f_al.has_vfpu && f_al.no_gp_rel
+    assert f_al.max_atomic_width == 0u8 && f_al.elf_flags == 0x1000_1001u32
+
+    let f_me = mips_features(MipsCpu.AllegrexMe)
+    assert f_me.cpu is MipsCpu.AllegrexMe
+    assert !f_me.has_3op_mul && f_me.single_float_only && f_me.has_allegrex_ext && !f_me.has_vfpu && f_me.no_gp_rel
+    assert f_me.max_atomic_width == 0u8 && f_me.elf_flags == 0x1000_1001u32
+
+    let f_gen = mips_features(MipsCpu.Generic)
+    assert !f_gen.has_vfpu && f_gen.has_3op_mul && !f_gen.has_allegrex_ext
+}
+
+test "mips32 bare-metal cache, hazard, CP0, mfic/mtic, and FCSR bit-pattern encodings" {
+    // Allegrex subtarget: hazard_barrier emits nop; nop (2 words).
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, MipsReg.A0, 0x1Au8, 0i16)        // cache 0x1A, 0($a0) = 0xBC9A_0000
+    mips_hazard_barrier(mut a)                         // nop; nop
+    mips_mfc0(mut a, MipsReg.V0, 12u8, 0u8)            // mfc0 $v0, $12, 0   = 0x4002_6000
+    mips_mtc0(mut a, MipsReg.A0, 12u8, 0u8)            // mtc0 $a0, $12, 0   = 0x4084_6000
+    mips_eret(mut a)                                   // eret               = 0x4200_0018
+    mips_mfic(mut a, MipsReg.T8)                       // mfic $t8           = 0x7018_0024
+    mips_mtic(mut a, MipsReg.Zero)                     // mtic $zero         = 0x7000_0026
+    mips_cfc1(mut a, MipsReg.V0, 31u8)                 // cfc1 $v0, $31      = 0x4442_F800
+    mips_ctc1(mut a, MipsReg.A0, 31u8)                 // ctc1 $a0, $31      = 0x44C4_F800
+    let .Ok(img) = (try mips32_finish(mut a)) else { assert false; return }
+    assert img.text.len() == 40u64
+    assert mips_read_u32_le(img.text.view_of(), 0u64) == 0xBC9A_0000u32
+    assert mips_read_u32_le(img.text.view_of(), 4u64) == 0x0000_0000u32
+    assert mips_read_u32_le(img.text.view_of(), 8u64) == 0x0000_0000u32
+    assert mips_read_u32_le(img.text.view_of(), 12u64) == 0x4002_6000u32
+    assert mips_read_u32_le(img.text.view_of(), 16u64) == 0x4084_6000u32
+    assert mips_read_u32_le(img.text.view_of(), 20u64) == 0x4200_0018u32
+    assert mips_read_u32_le(img.text.view_of(), 24u64) == 0x7018_0024u32
+    assert mips_read_u32_le(img.text.view_of(), 28u64) == 0x7000_0026u32
+    assert mips_read_u32_le(img.text.view_of(), 32u64) == 0x4442_F800u32
+    assert mips_read_u32_le(img.text.view_of(), 36u64) == 0x44C4_F800u32
+
+    // Generic MIPS32r2 subtarget: hazard_barrier emits ehb (0x0000_00C0).
+    let g = mips32_new_for(MIPS_FEATURES_GENERIC)
+    mips_hazard_barrier(mut g)
+    let .Ok(gimg) = (try mips32_finish(mut g)) else { assert false; return }
+    assert gimg.text.len() == 4u64
+    assert mips_read_u32_le(gimg.text.view_of(), 0u64) == 0x0000_00C0u32
+}
+
+test "mips32 inline mfic/mtic atomics vs libcall path and privilege gating" {
+    // Build a minimal BIR function with 32-bit AtomicRmw (Add) + AtomicCmpXchg.
+    let m = BirModule {
+        entry: 0u32, uses_arena: false, uses_process: false,
+        structs: [], struct_order: [],
+        enums: [], enum_order: [],
+        consts: [], const_order: [],
+        functions: [], services: [], names: [], runtime: [], strings: [],
+        refs: [],
+        types: [
+            BirTypeNode.Unit,
+            BirTypeNode.Scalar { scalar: BirScalar.U32 },
+            BirTypeNode.Scalar { scalar: BirScalar.U64 },
+            BirTypeNode.Bool,
+            BirTypeNode.Tuple { items: [1u32, 3u32] },
+        ],
+        baked: [], bytes: std.buf.new<u8>(),
+    }
+    let f_atom = BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "addr", slot: 0u32, ty: 2u32, convention: ParamConvention.Move }],
+        return_type: 1u32,
+        slots: [BirSlot { id: 0u32, name: "addr", ty: 2u32, kind: BirSlotKind.ParamValue }],
+        reg_types: [2u32, 1u32, 1u32, 1u32, 4u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [
+                BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } } },
+                BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U32, bits: 1u64 } } },
+                BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.Const { dst: 2u32, value: BirLiteral.Scalar { scalar: BirScalar.U32, bits: 5u64 } } },
+                BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.AtomicRmw { dst: 3u32, target: AtomTarget.Addr { addr: 0u32 }, val: 1u32, width: AtomWidth.U32, op: AtomRmwOp.Add, order: 2u32 } },
+                BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.AtomicCmpXchg { dst: 4u32, target: AtomTarget.Addr { addr: 0u32 }, expected: 3u32, desired: 1u32, width: AtomWidth.U32, ok: 2u32, fail_order: 2u32 } },
+            ],
+            term: BirTerminator.Return { value: 3u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+
+    // 1. Kernel/bare-metal (`allow_irq_mask_atomics = true`): emits inline mfic/mtic, zero __atomic_* relocs.
+    let ak = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    let ok_k = try { lower_mips32_add_fn(mut ak, m, f_atom, "kern_atom", [], [], 3i32, true, true)?; true } catch { _ => false }
+    assert ok_k
+    let .Ok(img_k) = (try mips32_finish(mut ak)) else { assert false; return }
+    let saw_mfic = false
+    let saw_mtic0 = false
+    let off_k: u64 = 0u64
+    while off_k + 4u64 <= img_k.text.len() {
+        let w = mips_read_u32_le(img_k.text.view_of(), off_k)
+        if w == 0x7018_0024u32 { saw_mfic = true }
+        if w == 0x7000_0026u32 { saw_mtic0 = true }
+        off_k += 4u64
+    }
+    assert saw_mfic && saw_mtic0
+    for r in img_k.relocs { assert !r.symbol.starts_with("__atomic_") }
+
+    // 2. Unprivileged (`allow_irq_mask_atomics = false`): emits __atomic_* libcalls, zero mfic/mtic.
+    let au = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    let ok_u = try { lower_mips32_add_fn(mut au, m, f_atom, "user_atom", [], [], 3i32, false, false)?; true } catch { _ => false }
+    assert ok_u
+    let .Ok(img_u) = (try mips32_finish(mut au)) else { assert false; return }
+    let saw_fetch_add = false
+    let saw_cas = false
+    for r in img_u.relocs {
+        if r.symbol == "__atomic_fetch_add_4" { saw_fetch_add = true }
+        if r.symbol == "__atomic_compare_exchange_4" { saw_cas = true }
+    }
+    assert saw_fetch_add && saw_cas
+
+    // 3. Privilege rejection: Mfc0/Mfic rejected when allow_privileged == false, allowed when true.
+    let f_priv = BirFunction {
+        def: 1u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 1u32, slots: [], reg_types: [1u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "entry", loop_origin: Option.None,
+            insts: [BirInst { origin: Option.None, body_start: 0u64, body_len: 0u64, op: BirOp.MipsArch { dst: Option.Some(0u32), kind: MipsArchOp.Mfic, args: [], imm0: 0u8, imm1: 0u8 } }],
+            term: BirTerminator.Return { value: 0u32, origin: Option.None },
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let a_deny = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    let denied = try { lower_mips32_add_fn(mut a_deny, m, f_priv, "priv_deny", [], [], 3i32, false, false)?; false } catch { _ => true }
+    assert denied
+    let a_gen = mips32_new_for(MIPS_FEATURES_GENERIC)
+    let gen_denied = try { lower_mips32_add_fn(mut a_gen, m, f_priv, "priv_gen_deny", [], [], 3i32, true, false)?; false } catch { _ => true }
+    assert gen_denied
+    let a_ok = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    let allowed = try { lower_mips32_add_fn(mut a_ok, m, f_priv, "priv_ok", [], [], 3i32, true, false)?; true } catch { _ => false }
+    assert allowed
+}

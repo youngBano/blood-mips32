@@ -529,11 +529,14 @@ priv fn pkg_link(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name:
         tree,
         id,
         "Link",
-        ["c_sources", "include_dirs", "c_flags", "libs", "lib_dirs", "frameworks", "ld_flags"],
+        ["c_sources", "asm_sources", "include_dirs", "c_flags", "libs", "lib_dirs", "frameworks", "ld_flags"],
         .Some(name.clone()),
     )?
+    let srcs = pkg_link_strs(tree, link, name, "c_sources")?
+    let asms = pkg_link_strs(tree, link, name, "asm_sources")?
+    for s in asms { srcs.push(s.clone()) }
     LinkSpec {
-        c_sources: pkg_link_strs(tree, link, name, "c_sources")?,
+        c_sources: srcs,
         include_dirs: pkg_link_strs(tree, link, name, "include_dirs")?,
         c_flags: pkg_link_strs(tree, link, name, "c_flags")?,
         libs: pkg_link_strs(tree, link, name, "libs")?,

@@ -357,7 +357,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     let mode = rt.mode
     if mode is RtMode.Shared { fail BodyGap { reason: "shared runtime is supplied by the host" } }
     let target = rt_input_target(rt)?
-    if target_is_freestanding(target) {
+    if target_is_freestanding(target) && !(target is LlvmTarget.MipselNone || target is LlvmTarget.MipselAllegrexNone) {
         return match target {
             LlvmTarget.Wasm32Unknown => rt.emit_wasm_rt_ir()?
             _ => fail BodyGap { reason: "no freestanding page source for target ${rt.target}" }
@@ -379,7 +379,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else if target is LlvmTarget.Wasm32Wasi {
         // Define write before the stderr helper would declare it as an external.
         push_wasi_stdio(mut out)
-    } else if target_is_psp(target) || target is LlvmTarget.MipselNone {
+    } else if target_is_psp(target) || target is LlvmTarget.MipselNone || target is LlvmTarget.MipselAllegrexNone {
         // Sony PSP uses newlib + `runtime/psp/` (no POSIX signals, mmap, or getauxval).
         push_c_decls(
             mut decls,

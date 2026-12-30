@@ -139,7 +139,7 @@ pub fn link_target_flag(target: Target) -> str {
 /// Darwin's deployment pin on Mach-O, `--target=mipsel-unknown-none` for stock Clang on Sony PSP,
 /// and `--target=<canonical triple>` on COFF, ELF and Wasm.
 pub fn link_effective_target_flag(target: Target) -> str {
-    if target.is_psp() {
+    if target.is_psp() || target.llvm_target() is compiler.LlvmTarget.MipselAllegrexNone {
         return "--target=mipsel-unknown-none"
     }
     match target.obj_format() {

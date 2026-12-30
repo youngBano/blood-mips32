@@ -851,6 +851,7 @@ priv fn link_objects_staged(
     let fmt = target.obj_format()
     let wasm = fmt is compiler.ObjFormat.Wasm
     let psp = target.is_psp()
+    let mips32_bare = (fmt is compiler.ObjFormat.Elf32Mips) && !psp
     let apple = fmt is compiler.ObjFormat.MachO
     let elf = fmt is compiler.ObjFormat.Elf && !psp
     let cc_prog = if wasm {
@@ -858,7 +859,7 @@ priv fn link_objects_staged(
             .Some(.At { path }) if path != "" => path.clone()
             _ => link_wasm_ld_program()
         }
-    } else if psp {
+    } else if psp || mips32_bare {
         link_psp_lld_program(resolved_cc)
     } else {
         link_cc_program(plan.kind, target, resolved_cc, plan.knobs.lto)
@@ -1054,6 +1055,9 @@ priv fn link_objects_staged(
                         else if psp {
                             let ld_script = psp_write_prx_ld(scratch_dir)?
                             link_psp_lld_argv(linked, eff_inputs, scratch.rsp, link_out, ld_script, psp_rt_archive_path())
+                        }
+                        else if mips32_bare {
+                            link_mips32_bare_lld_argv(linked, eff_inputs, scratch.rsp, link_out)
                         }
                         else { link_argv_with_android_sysroot(linked, eff_inputs, scratch.rsp, link_out, lld, linked.knobs, scratch.ver, android_sysroot) }
                     if elf && is_clang && driver_triple != target.triple() {

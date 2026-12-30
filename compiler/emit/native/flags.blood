@@ -308,6 +308,12 @@ priv fn native_plan_flags_with(purpose: blood.drive_core.EmitPurpose, cc: CcIden
             out.push(wf.clone())
         }
     }
+    if cc_target_resolved(cc.target) is Option.Some(pt) && pt.obj_format() is compiler.ObjFormat.Elf32Mips {
+        let mips_asm_flags: [str; 6] = ["-march=mips2", "-mabi=32", "-msingle-float", "-mno-abicalls", "-fno-pic", "-G0"]
+        for mf in mips_asm_flags {
+            if !native_flags_has_option(out, mf) { out.push(mf.clone()) }
+        }
+    }
     // Forward the final effective `-isysroot` only when the package has no explicit SDK.
     // Skip operands of other two-token flags and a dangling trailing bare `-isysroot`.
     if !blood.drive_core.cc_flags_have_apple_sysroot(out) {

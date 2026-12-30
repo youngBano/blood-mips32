@@ -6,30 +6,30 @@ priv extern service PspHarness {
     fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
 }
 
-priv fn f32_fl(x: f32) -> f32 { x.floor() }
-priv fn f32_ce(x: f32) -> f32 { x.ceil() }
-priv fn f32_tr(x: f32) -> f32 { x.trunc() }
-priv fn f32_sq(x: f32) -> f32 { x.sqrt() }
-priv fn f32_ab(x: f32) -> f32 { x.abs() }
-priv fn f32_rm(a: f32, b: f32) -> f32 { a % b }
+priv fn f32_fl(x: f32) -> f32 { std.f32.black_box(x).floor() }
+priv fn f32_ce(x: f32) -> f32 { std.f32.black_box(x).ceil() }
+priv fn f32_tr(x: f32) -> f32 { std.f32.black_box(x).trunc() }
+priv fn f32_sq(x: f32) -> f32 { std.f32.black_box(x).sqrt() }
+priv fn f32_ab(x: f32) -> f32 { std.f32.black_box(x).abs() }
+priv fn f32_rm(a: f32, b: f32) -> f32 { std.f32.black_box(a) % std.f32.black_box(b) }
 
-priv fn f64_fl(x: f64) -> f64 { x.floor() }
-priv fn f64_ce(x: f64) -> f64 { x.ceil() }
-priv fn f64_tr(x: f64) -> f64 { x.trunc() }
-priv fn f64_sq(x: f64) -> f64 { x.sqrt() }
-priv fn f64_ab(x: f64) -> f64 { x.abs() }
-priv fn f64_rm(a: f64, b: f64) -> f64 { a % b }
+priv fn f64_fl(x: f64) -> f64 { std.f64.black_box(x).floor() }
+priv fn f64_ce(x: f64) -> f64 { std.f64.black_box(x).ceil() }
+priv fn f64_tr(x: f64) -> f64 { std.f64.black_box(x).trunc() }
+priv fn f64_sq(x: f64) -> f64 { std.f64.black_box(x).sqrt() }
+priv fn f64_ab(x: f64) -> f64 { std.f64.black_box(x).abs() }
+priv fn f64_rm(a: f64, b: f64) -> f64 { std.f64.black_box(a) % std.f64.black_box(b) }
 
-priv fn i64_to_f32(x: i64) -> f32 { x.to_f32() }
-priv fn u64_to_f32(x: u64) -> f32 { x.to_f32() }
-priv fn i64_to_f64(x: i64) -> f64 { x.to_f64() }
-priv fn u64_to_f64(x: u64) -> f64 { x.to_f64() }
-priv fn f32_to_i64(x: f32) -> i64 { x.to_i64() }
-priv fn f32_to_u64(x: f32) -> u64 { x.to_u64() }
-priv fn f64_to_i64(x: f64) -> i64 { x.to_i64() }
-priv fn f64_to_u64(x: f64) -> u64 { x.to_u64() }
-priv fn f64_to_f32(x: f64) -> f32 { x.to_f32() }
-priv fn f32_to_f64(x: f32) -> f64 { x.to_f64() }
+priv fn i64_to_f32(x: i64) -> f32 { std.i64.black_box(x).to_f32() }
+priv fn u64_to_f32(x: u64) -> f32 { std.u64.black_box(x).to_f32() }
+priv fn i64_to_f64(x: i64) -> f64 { std.i64.black_box(x).to_f64() }
+priv fn u64_to_f64(x: u64) -> f64 { std.u64.black_box(x).to_f64() }
+priv fn f32_to_i64(x: f32) -> i64 { std.f32.black_box(x).to_i64() }
+priv fn f32_to_u64(x: f32) -> u64 { std.f32.black_box(x).to_u64() }
+priv fn f64_to_i64(x: f64) -> i64 { std.f64.black_box(x).to_i64() }
+priv fn f64_to_u64(x: f64) -> u64 { std.f64.black_box(x).to_u64() }
+priv fn f64_to_f32(x: f64) -> f32 { std.f64.black_box(x).to_f32() }
+priv fn f32_to_f64(x: f32) -> f64 { std.f32.black_box(x).to_f64() }
 
 @export("blood_test_main")
 pub fn blood_test_main() -> i32 {

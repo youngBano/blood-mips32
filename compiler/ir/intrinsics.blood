@@ -286,6 +286,16 @@ pub enum IntrinsicId {
     /// `linear_not_consumed` when the substituted buffer type is still linear. Appended after
     /// `SimdBitcast` so existing `IntrinsicId` wire ordinals stay unchanged.
     BufDropFromDiscard,
+    /// MIPS32/Allegrex architecture intrinsics (appended so existing ordinals stay unchanged).
+    MipsCacheOp,
+    MipsHazardBarrier,
+    MipsMfc0,
+    MipsMtc0,
+    MipsEret,
+    MipsMfic,
+    MipsMtic,
+    MipsCfc1,
+    MipsCtc1,
 }
 
 pub struct Row {
@@ -575,8 +585,17 @@ priv const ROW_CRC32C_RAW_U64: Row = Row { id: .Crc32cRawU64, total: true, deter
 priv const ROW_SIMD_FROM_BITMASK: Row = Row { id: .SimdFromBitmask, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.MaskBits], ret: .SimdMask }
 priv const ROW_SIMD_BITCAST: Row = Row { id: .SimdBitcast, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.SimdAny], ret: .SimdAny }
 priv const ROW_BUF_DROP_FROM_DISCARD: Row = Row { id: .BufDropFromDiscard, ..ROW_BUF_DROP_FROM }
+priv const ROW_MIPS_CACHE_OP: Row = Row { id: .MipsCacheOp, total: false, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }, .Index], ret: .Unit }
+priv const ROW_MIPS_HAZARD_BARRIER: Row = Row { id: .MipsHazardBarrier, total: false, deterministic: false, result: .Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: .Unit }
+priv const ROW_MIPS_MFC0: Row = Row { id: .MipsMfc0, total: false, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }, .Word { bits: 32 }], ret: .Word { bits: 32 } }
+priv const ROW_MIPS_MTC0: Row = Row { id: .MipsMtc0, total: false, deterministic: false, result: .Absent, args: [.AnyView, .AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }, .Word { bits: 32 }, .Word { bits: 32 }], ret: .Unit }
+priv const ROW_MIPS_ERET: Row = Row { id: .MipsEret, total: false, deterministic: false, result: .Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: .Unit }
+priv const ROW_MIPS_MFIC: Row = Row { id: .MipsMfic, total: false, deterministic: false, result: .Absent, args: [], caps: blood.Cap.Unsafe.bit(), types: [], ret: .Word { bits: 32 } }
+priv const ROW_MIPS_MTIC: Row = Row { id: .MipsMtic, total: false, deterministic: false, result: .Absent, args: [.AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }], ret: .Unit }
+priv const ROW_MIPS_CFC1: Row = Row { id: .MipsCfc1, total: false, deterministic: false, result: .Absent, args: [.AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }], ret: .Word { bits: 32 } }
+priv const ROW_MIPS_CTC1: Row = Row { id: .MipsCtc1, total: false, deterministic: false, result: .Absent, args: [.AnyView, .AnyView], caps: blood.Cap.Unsafe.bit(), types: [.Word { bits: 32 }, .Word { bits: 32 }], ret: .Unit }
 
-pub const ROWS: [Row; 182] = [
+pub const ROWS: [Row; 191] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -617,6 +636,8 @@ pub const ROWS: [Row; 182] = [
     ROW_SIMD_FROM_BITMASK,
     ROW_SIMD_BITCAST,
     ROW_BUF_DROP_FROM_DISCARD,
+    ROW_MIPS_CACHE_OP, ROW_MIPS_HAZARD_BARRIER, ROW_MIPS_MFC0, ROW_MIPS_MTC0,
+    ROW_MIPS_ERET, ROW_MIPS_MFIC, ROW_MIPS_MTIC, ROW_MIPS_CFC1, ROW_MIPS_CTC1,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -634,11 +655,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 182] = {
-    let out: [u64; 182] = [0; 182]
+priv const ROW_META: [u64; 191] = {
+    let out: [u64; 191] = [0; 191]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..182 {
+    for k in 0..191 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -668,8 +689,8 @@ priv const ROW_META: [u64; 182] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 182] = {
-    let out: [IntrinsicId; 182] = [.SizeOf; 182]
+priv const ROW_IDS: [IntrinsicId; 191] = {
+    let out: [IntrinsicId; 191] = [.SizeOf; 191]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -766,6 +787,10 @@ pub fn row_at(id: IntrinsicId) -> Row {
         .SimdFromBitmask => ROW_SIMD_FROM_BITMASK,
         .SimdBitcast => ROW_SIMD_BITCAST,
         .BufDropFromDiscard => ROW_BUF_DROP_FROM_DISCARD,
+        .MipsCacheOp => ROW_MIPS_CACHE_OP, .MipsHazardBarrier => ROW_MIPS_HAZARD_BARRIER,
+        .MipsMfc0 => ROW_MIPS_MFC0, .MipsMtc0 => ROW_MIPS_MTC0,
+        .MipsEret => ROW_MIPS_ERET, .MipsMfic => ROW_MIPS_MFIC, .MipsMtic => ROW_MIPS_MTIC,
+        .MipsCfc1 => ROW_MIPS_CFC1, .MipsCtc1 => ROW_MIPS_CTC1,
     }
 }
 
@@ -848,6 +873,10 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "slice_sub" => Option.Some(IntrinsicId.SliceSub), "str_slice" => Option.Some(IntrinsicId.StrSlice),
             "offset_of" => .Some(.OffsetOf), "site_here" => .Some(.SiteHere),
             "fork_open" => .Some(.ForkOpen), "fork_seal" => .Some(.ForkSeal),
+            "mips_mfc0" => .Some(.MipsMfc0), "mips_mtc0" => .Some(.MipsMtc0),
+            "mips_eret" => .Some(.MipsEret), "mips_mfic" => .Some(.MipsMfic),
+            "mips_mtic" => .Some(.MipsMtic), "mips_cfc1" => .Some(.MipsCfc1),
+            "mips_ctc1" => .Some(.MipsCtc1),
             _ => Option.None
         },
         10 => match text {
@@ -891,6 +920,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "simd_compress" => Option.Some(IntrinsicId.SimdCompress), "simd_widen_u8" => Option.Some(IntrinsicId.SimdWidenU8), "simd_widen_i8" => Option.Some(IntrinsicId.SimdWidenI8),
             "compress_bits" => .Some(.CompressBits), "str_from_char" => Option.Some(IntrinsicId.StrFromChar),
             "fork_drop_box" => .Some(.ForkDropBox),
+            "mips_cache_op" => .Some(.MipsCacheOp),
             _ => Option.None
         },
         14 => match text {
@@ -930,6 +960,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "atomic_fetch_sub_at" => Option.Some(IntrinsicId.AtomicFetchSubAt), "rt_atomic_store_u64" => Option.Some(IntrinsicId.RtAtomicStoreU64),
             "rt_slice_from_parts" => Option.Some(IntrinsicId.RtSliceFromParts), "volatile_zero_bytes" => Option.Some(IntrinsicId.VolatileZeroBytes), "volatile_zero_slice" => Option.Some(IntrinsicId.VolatileZeroSlice),
             "buf_push_within_cap" => Option.Some(IntrinsicId.BufPushWithinCap),
+            "mips_hazard_barrier" => .Some(.MipsHazardBarrier),
             _ => Option.None
         },
         20 => match text {

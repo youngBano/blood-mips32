@@ -418,7 +418,9 @@ priv fn native_check_finish(status: AsmFinish) fails { NativeGap } {
 priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: LlvmTarget, program: Option<NativeProgram>) -> ObjImage fails { NativeGap } {
     let prof = target_profile(on)
     if prof.arch is TargetArch.Mips32 {
-        return lower_mips32_image_for(m, defs, syms, prof.mips_features(), prof.os_tag().to_i32())?
+        let priv_ok = prof.allows_privileged_mips()
+        let irq_atomics = priv_ok && prof.mips_features().has_allegrex_ext && prof.mips_features().max_atomic_width == 0u8
+        return lower_mips32_image_for(m, defs, syms, prof.mips_features(), prof.os_tag().to_i32(), priv_ok, irq_atomics)?
     }
     let c = NativeCode { on, memo: abi_memo_at(m, target_ptr_width(on)) }
     let entries: Vec<Label> = []
@@ -843,6 +845,7 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .Fork { step } => c.fork(b, step)?
         .VolatileLoad => fail .Op(.VolatileLoad)
         .VolatileStore => fail .Op(.VolatileStore)
+        .MipsArch => fail .Op(.VolatileLoad)
         .HostIo => fail NativeGap.Op(.HostIo)
     }
 }

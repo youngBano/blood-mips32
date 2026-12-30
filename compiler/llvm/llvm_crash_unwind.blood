@@ -79,6 +79,7 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         | LlvmTarget.Wasm32Unknown
         | LlvmTarget.Wasm32Wasi
         | LlvmTarget.MipselNone
+        | LlvmTarget.MipselAllegrexNone
         | LlvmTarget.MipselPsp
         | LlvmTarget.MipselPspKernel => .None
     }
@@ -1284,7 +1285,7 @@ pub fn push_crash_unwind_runtime(mut out: str, link: str, target: LlvmTarget, li
         push_windows_crash_runtime(mut out, link, target, library, mode)
         return
     }
-    if target_is_wasm(target) || target_is_psp(target) {
+    if target_is_wasm(target) || target_profile(target).arch is TargetArch.Mips32 {
         push_wasm_crash_stubs(mut out, link)
         return
     }

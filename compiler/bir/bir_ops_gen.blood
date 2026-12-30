@@ -243,6 +243,29 @@ pub enum BirOp {
     VolatileStore { @compiler.BirIds(role: "reg", access: "read") addr: u32, @compiler.BirIds(role: "reg", access: "read") val: u32, width: AtomWidth },
     /// Structured fork outcome-box protocol step (verified in `blood.prove`).
     Fork { step: BirForkOp },
+    /// Architecture-specific MIPS32/Allegrex instruction (`cache`, `hazard_barrier`,
+    /// `mfc0`, `mtc0`, `eret`, `mfic`, `mtic`, `cfc1`, `ctc1`).
+    MipsArch {
+        @compiler.BirIds(role: "reg", access: "def") dst: Option<u32>,
+        kind: MipsArchOp,
+        @compiler.BirIds(role: "reg", access: "read") args: Vec<u32>,
+        @compiler.BirIds(role: "plain") imm0: u8,
+        @compiler.BirIds(role: "plain") imm1: u8,
+    },
+}
+
+/// MIPS32/Allegrex architecture instruction selector for `BirOp.MipsArch`.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum MipsArchOp {
+    CacheOp,
+    HazardBarrier,
+    Mfc0,
+    Mtc0,
+    Eret,
+    Mfic,
+    Mtic,
+    Cfc1,
+    Ctc1,
 }
 
 @derive(bind.Pack, compiler.BirIds, Copy)
@@ -371,7 +394,7 @@ pub fn bir_op_family(op: BirOp) -> BirOpFamily {
         | BirOp.RtMemcpy | BirOp.RtMemmove | BirOp.RtMemcmp | BirOp.RtAtomicLoadU64
         | BirOp.RtAtomicStoreU64 | BirOp.RtAtomicAddI64 | BirOp.RtStateGet | BirOp.RtStateSet | BirOp.RtTrap | BirOp.RtStrParts
         | BirOp.RtStrFromParts | BirOp.RtSliceFromParts | BirOp.RtJobParts | BirOp.RtSlicePtr | BirOp.RtBindBorrow
-        | .VolatileLoad | .VolatileStore => .Gap,
+        | .VolatileLoad | .VolatileStore | .MipsArch => .Gap,
         BirOp.MakeStruct | BirOp.MakeTuple | BirOp.MakeArrayRepeat | BirOp.ExtractField | BirOp.MakeEnum | BirOp.ExtractEnumTag
         | BirOp.ExtractEnumField | BirOp.ConstructRec | BirOp.TakeRec | BirOp.ReadRecTag | BirOp.LoadPlace | BirOp.StorePlace
         | BirOp.DropSlot | BirOp.TakeSlot | BirOp.CheckBounds | BirOp.SwapPlaces | BirOp.LendPlace => BirOpFamily.Aggregate,

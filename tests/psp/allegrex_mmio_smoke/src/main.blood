@@ -1,0 +1,131 @@
+/// Bare-metal `allegrex-none` external-package smoke test exercising:
+///   - `std.arch.mips32.volatile_load_u{8,16,32,64}` & `volatile_store_u{8,16,32,64}` with 32-bit addresses
+///   - `std.arch.mips32.sync()`
+///   - `std.arch.mips32.cache_op` with imported sealed `std.arch.mips32.CACHE_*` constants
+///   - `std.arch.mips32.mfc0` / `mtc0` with both imported `std.arch.mips32.CP0_*` and local `const`s
+namespace allegrex_mmio_smoke;
+
+const KSEG1_VRAM: u32    = 0x4000_0000u32
+const GE_STALL_REG: u32  = 0xBD40_010Cu32
+const LOCAL_CP0_SEL: u32 = 0u32
+const LOCAL_CP0_EPC: u32 = 14u32
+
+@align(64)
+@section(".dma_buf")
+@used
+const DMA_RING_SEED: [u32; 4] = [0xDEADBEEFu32, 0xCAFEBABEu32, 0x12345678u32, 0x9ABCDEF0u32]
+
+@export("mmio_read_u8")
+pub fn mmio_read_u8(addr: u32) -> u8 {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_load_u8(addr)
+    }
+}
+
+@export("mmio_read_u16")
+pub fn mmio_read_u16(addr: u32) -> u16 {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_load_u16(addr)
+    }
+}
+
+@export("mmio_read_u32")
+pub fn mmio_read_u32(addr: u32) -> u32 {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_load_u32(addr)
+    }
+}
+
+@export("mmio_read_u64")
+pub fn mmio_read_u64(addr: u32) -> u64 {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_load_u64(addr)
+    }
+}
+
+@export("mmio_write_u8")
+pub fn mmio_write_u8(addr: u32, val: u8) {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_store_u8(addr, val)
+    }
+}
+
+@export("mmio_write_u16")
+pub fn mmio_write_u16(addr: u32, val: u16) {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_store_u16(addr, val)
+    }
+}
+
+@export("mmio_write_u32")
+pub fn mmio_write_u32(addr: u32, val: u32) {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_store_u32(addr, val)
+    }
+}
+
+@export("mmio_write_u64")
+pub fn mmio_write_u64(addr: u32, val: u64) {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_store_u64(addr, val)
+    }
+}
+
+/// Anti-DSE: two consecutive volatile stores to the exact same MMIO address MUST emit two `sw`s.
+@export("mmio_anti_dse_u32")
+pub fn mmio_anti_dse_u32(addr: u32, v1: u32, v2: u32) {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_store_u32(addr, v1)
+        std.arch.mips32.volatile_store_u32(addr, v2)
+    }
+}
+
+/// Anti-CSE: two consecutive volatile loads from the exact same MMIO address MUST emit two `lw`s.
+@export("mmio_anti_cse_u32")
+pub fn mmio_anti_cse_u32(addr: u32) -> u32 {
+    provide { std.Unsafe } {
+        let a = std.arch.mips32.volatile_load_u32(addr)
+        let b = std.arch.mips32.volatile_load_u32(addr)
+        a ^ b
+    }
+}
+
+@export("mmio_kseg1_ge_probe")
+pub fn mmio_kseg1_ge_probe(cmd: u32) -> u32 {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_store_u32(KSEG1_VRAM, cmd)
+        std.arch.mips32.sync()
+        std.arch.mips32.volatile_store_u32(GE_STALL_REG, KSEG1_VRAM)
+        std.arch.mips32.volatile_load_u32(GE_STALL_REG)
+    }
+}
+
+@export("cache_and_cp0_probe")
+pub fn cache_and_cp0_probe(addr: u64) -> u32 {
+    provide { std.Unsafe } {
+        std.arch.mips32.cache_op(std.arch.mips32.CACHE_DCACHE_HIT_WB, addr)
+        std.arch.mips32.cache_op(std.arch.mips32.CACHE_DCACHE_HIT_INV, addr)
+        std.arch.mips32.cache_op(std.arch.mips32.CACHE_ICACHE_HIT_INV, addr)
+        std.arch.mips32.sync()
+        std.arch.mips32.hazard_barrier()
+        let cnt = std.arch.mips32.mfc0(std.arch.mips32.CP0_COUNT, LOCAL_CP0_SEL)
+        std.arch.mips32.mtc0(LOCAL_CP0_EPC, LOCAL_CP0_SEL, cnt)
+        cnt
+    }
+}
+
+pub fn main() {
+    let a: u32 = KSEG1_VRAM
+    let _ = mmio_read_u8(a)
+    let _ = mmio_read_u16(a)
+    let _ = mmio_read_u32(a)
+    let _ = mmio_read_u64(a)
+    mmio_write_u8(a, 0xAAu8)
+    mmio_write_u16(a, 0xBEEFu16)
+    mmio_write_u32(a, 0x1234_5678u32)
+    mmio_write_u64(a, 0x0123_4567_89AB_CDEFu64)
+    mmio_anti_dse_u32(a, DMA_RING_SEED[0], DMA_RING_SEED[1])
+    let _ = mmio_anti_cse_u32(a)
+    let _ = mmio_kseg1_ge_probe(0u32)
+    let _ = cache_and_cp0_probe(a.to_u64())
+}

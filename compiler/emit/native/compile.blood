@@ -228,7 +228,9 @@ priv fn native_pp_fwd_skip(flags: Vec<str>, i: u64, mut drop_next_xclang: bool, 
 /// including `-Xclang`/`-Xpreprocessor`-forwarded forms, and appending
 /// `-Wno-unused-command-line-argument` so `-Werror` accepts the remaining flags).
 priv fn native_pp_compile_argv(cc_path: str, target_flag: str, flags: Vec<str>, orig_src: str, pp_path: str, obj: str) -> Vec<str> {
-    let lang = if orig_src.ends_with(".m") { "objective-c-cpp-output" } else { "cpp-output" }
+    let lang = if orig_src.ends_with(".m") { "objective-c-cpp-output" }
+        else if orig_src.ends_with(".S") || orig_src.ends_with(".s") { "assembler" }
+        else { "cpp-output" }
     let argv: Vec<str> = [cc_path.clone(), "-c", "-x", lang.clone()]
     if target_flag != "" { argv.push(target_flag.clone()) }
     let drop_next_xclang = false

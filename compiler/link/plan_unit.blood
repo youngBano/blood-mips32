@@ -472,9 +472,9 @@ priv fn plan_verify_bir(checked: blood.own.CheckedBody, env: blood.Sigs, timed: 
     let (planned, abi_memo) = blood.own.plan_cfg_with_memo(g, env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, extern_sigs, mut write_env)?
     timing.plan_cfg_ns = plan_elapsed(timed, t_cfg)
     let t_emit = plan_clock(timed)
+    plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
     let f_raw = try { blood.cfg.emit_bir(write_env, planned)? } catch { gap => fail write_gap_from(gap) }
     timing.emit_bir_ns = plan_elapsed(timed, t_emit)
-    plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
     if f_raw.fork_role is .Sink | .JobOnce
         && !blood.prove.is_valid_fork_candidate(write_env.module, f_raw)
     {

@@ -425,6 +425,7 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
         | LlvmTarget.Wasm32Unknown
         | LlvmTarget.Wasm32Wasi
         | LlvmTarget.MipselNone
+        | LlvmTarget.MipselAllegrexNone
         | LlvmTarget.MipselPsp
         | LlvmTarget.MipselPspKernel => {
             let nonlazy = target_uses_nonlazybind(t)

@@ -203,16 +203,19 @@ pub enum LlvmTarget {
     Aarch64WatchosSimulator,
     Aarch64Android,
     MipselNone,
+    MipselAllegrexNone,
     MipselPsp,
     MipselPspKernel,
 }
 
-/// Axis 2 (CPU / Subtarget) for MIPS32: separates generic MIPS32r2 O32 from Sony PSP Allegrex.
+/// Axis 2 (CPU / Subtarget) for MIPS32: separates generic MIPS32r2 O32 from Sony PSP Allegrex
+/// (main CPU with VFPU) and Allegrex Media Engine (no VFPU).
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum MipsCpu {
     None,
     Generic,
     Allegrex,
+    AllegrexMe,
 }
 
 /// Pure `Copy` MIPS32 CPU feature profile driving instruction legality, FPU mode, atomics, and ELF flags.
@@ -223,8 +226,10 @@ pub struct MipsFeatures {
     pub has_3op_mul: bool,
     /// `true` on Allegrex (hardware COP1 `f32` only; `f64` lowers to soft-float libcalls).
     pub single_float_only: bool,
-    /// `true` on Allegrex (`min`, `max`, `wsbw`, `bitrev`, `clz`/`clo`, `madd`/`msub`).
+    /// `true` on Allegrex (`min`, `max`, `wsbw`, `bitrev`, `clz`/`clo`, `madd`/`msub`, `mfic`/`mtic`).
     pub has_allegrex_ext: bool,
+    /// `true` on main Allegrex CPU (COP2 VFPU present); `false` on Generic MIPS32 and Allegrex Media Engine.
+    pub has_vfpu: bool,
     /// `true` when `$gp`-relative small-data relocations (`.sdata`/`.sbss`/`R_MIPS_GPREL16`) are forbidden.
     pub no_gp_rel: bool,
     /// Maximum native lock-free atomic width in bits (`32` on generic MIPS32r2 `ll`/`sc`; `0` on Allegrex).
@@ -239,6 +244,7 @@ pub const MIPS_FEATURES_GENERIC: MipsFeatures = MipsFeatures {
     has_3op_mul: true,
     single_float_only: false,
     has_allegrex_ext: false,
+    has_vfpu: false,
     no_gp_rel: false,
     max_atomic_width: 32u8,
     elf_flags: 0x7000_1001u32,
@@ -253,6 +259,19 @@ pub const MIPS_FEATURES_ALLEGREX: MipsFeatures = MipsFeatures {
     has_3op_mul: false,
     single_float_only: true,
     has_allegrex_ext: true,
+    has_vfpu: true,
+    no_gp_rel: true,
+    max_atomic_width: 0u8,
+    elf_flags: 0x1000_1001u32,
+}
+
+/// Allegrex Media Engine (identical integer/cache/FPU constraints to Allegrex, without COP2 VFPU).
+pub const MIPS_FEATURES_ALLEGREX_ME: MipsFeatures = MipsFeatures {
+    cpu: MipsCpu.AllegrexMe,
+    has_3op_mul: false,
+    single_float_only: true,
+    has_allegrex_ext: true,
+    has_vfpu: false,
     no_gp_rel: true,
     max_atomic_width: 0u8,
     elf_flags: 0x1000_1001u32,
@@ -263,6 +282,7 @@ pub const MIPS_FEATURES_ALLEGREX: MipsFeatures = MipsFeatures {
 pub fn compiler.mips_features(cpu: MipsCpu) -> MipsFeatures {
     match cpu {
         MipsCpu.Allegrex => MIPS_FEATURES_ALLEGREX,
+        MipsCpu.AllegrexMe => MIPS_FEATURES_ALLEGREX_ME,
         MipsCpu.Generic | MipsCpu.None => MIPS_FEATURES_GENERIC,
     }
 }
@@ -402,8 +422,8 @@ pub struct TargetProfile {
     mips_cpu: MipsCpu = MipsCpu.None,
 }
 
-/// All twenty-one machine profiles in canonical order, projected from [[TargetSpec.profile]].
-pub const TARGET_PROFILES: [TargetProfile; 21] = [
+/// All twenty-two machine profiles in canonical order, projected from [[TargetSpec.profile]].
+pub const TARGET_PROFILES: [TargetProfile; 22] = [
     target_profile(.Aarch64MacOs), target_profile(.X86_64MacOs),
     target_profile(.X86_64Linux), target_profile(.Aarch64Linux),
     target_profile(.X86_64Windows), target_profile(.Aarch64Windows),
@@ -413,7 +433,8 @@ pub const TARGET_PROFILES: [TargetProfile; 21] = [
     target_profile(.Aarch64TvosSimulator), target_profile(.Aarch64Xros),
     target_profile(.Aarch64XrosSimulator), target_profile(.Aarch64Watchos),
     target_profile(.Aarch64WatchosSimulator), target_profile(.Aarch64Android),
-    target_profile(.MipselNone), target_profile(.MipselPsp), target_profile(.MipselPspKernel),
+    target_profile(.MipselNone), target_profile(.MipselAllegrexNone),
+    target_profile(.MipselPsp), target_profile(.MipselPspKernel),
 ]
 
 /// The `TargetProfile` for `t`, projected via [[TargetSpec.profile]] with zero heap allocation.
@@ -444,6 +465,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
         LlvmTarget.MipselNone => ("mipsel-none", "mipsel-unknown-none"),
+        LlvmTarget.MipselAllegrexNone => ("allegrex-none", "mipsel-allegrex-none"),
         LlvmTarget.MipselPsp => ("psp", "mipsel-sony-psp"),
         LlvmTarget.MipselPspKernel => ("psp-kernel", "mipsel-sony-psp-kernel"),
     }
@@ -539,6 +561,13 @@ pub fn TargetProfile.psp_mod_attribute(p: TargetProfile) -> u16 {
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.allows_kernel_mmio(p: TargetProfile) -> bool {
     p.os is TargetOsKind.PspKernel
+}
+
+/// Compile-time privilege gate for MIPS32 CP0 / `eret` / `mfic` / `mtic` instructions
+/// (allowed on kernel and bare-metal `Os.None`, forbidden on `PspUser`).
+@budget(max_heap_allocs: 0)
+pub fn TargetProfile.allows_privileged_mips(p: TargetProfile) -> bool {
+    p.os is TargetOsKind.PspKernel || p.os is TargetOsKind.None
 }
 
 /// The MIPS32 CPU feature profile for `p`.
@@ -681,7 +710,7 @@ pub enum WasmEnv { Freestanding, WasiP1 }
 
 /// 32-bit little-endian MIPS32 target operating system / privilege mode.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
-pub enum MipsTarget { None, PspUser, PspKernel }
+pub enum MipsTarget { None, AllegrexNone, PspUser, PspKernel }
 
 /// Closed, valid-by-construction compilation target.
 @derive(std.Eq, std.Ord, std.Show, bind.Pack, Copy)
@@ -737,6 +766,7 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Aarch64WatchosSimulator => TargetSpec.apple_app(.WatchOs(.Simulator)),
         .Aarch64Android => .Android,
         .MipselNone => TargetSpec.mips32(.None),
+        .MipselAllegrexNone => TargetSpec.mips32(.AllegrexNone),
         .MipselPsp => TargetSpec.mips32(.PspUser),
         .MipselPspKernel => TargetSpec.mips32(.PspKernel),
     }
@@ -764,6 +794,7 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
         .Wasm32(.Freestanding) => .Wasm32Unknown,
         .Wasm32(.WasiP1) => .Wasm32Wasi,
         .Mips32(.None) => .MipselNone,
+        .Mips32(.AllegrexNone) => .MipselAllegrexNone,
         .Mips32(.PspUser) => .MipselPsp,
         .Mips32(.PspKernel) => .MipselPspKernel,
     }
@@ -813,7 +844,7 @@ pub fn TargetSpec.env(s: TargetSpec) -> ParsedEnv {
         .Linux { libc: .Musl, .. } => .Musl,
         .Windows => .Msvc,
         .Android => .Android,
-        .Wasm32 | .Mips32(.None) => .Wasm,
+        .Wasm32 | .Mips32(.None) | .Mips32(.AllegrexNone) => .Wasm,
         .Mips32(.PspUser) | .Mips32(.PspKernel) => .Psp,
     }
 }
@@ -855,7 +886,7 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
     let ptr_width: PtrWidth = match arch { .Aarch64 | .X86_64 => .B64, .Wasm32 | .Mips32 => .B32 }
     let mips_cpu: MipsCpu = match s {
         .Mips32(.None) => .Generic,
-        .Mips32(.PspUser) | .Mips32(.PspKernel) => .Allegrex,
+        .Mips32(.AllegrexNone) | .Mips32(.PspUser) | .Mips32(.PspKernel) => .Allegrex,
         _ => .None,
     }
     let (os, c_abi, c_narrow_int_ext, c_bool_ext, weak_strategy, blame_section): (
@@ -881,7 +912,7 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
             (.Unknown, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .Omitted),
         .Wasm32(.WasiP1) =>
             (.Wasi, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .DotBloodBlame),
-        .Mips32(.None) =>
+        .Mips32(.None) | .Mips32(.AllegrexNone) =>
             (.None, .MipsO32, .SignZeroExt, .ZeroExt, .ElfComdat, .Omitted),
         .Mips32(.PspUser) =>
             (.PspUser, .MipsO32, .SignZeroExt, .ZeroExt, .ElfComdat, .Omitted),

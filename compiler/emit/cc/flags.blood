@@ -180,7 +180,7 @@ priv fn target_forward_flags(p: compiler.TargetProfile) -> Vec<str> {
     if p.is_windows() { out.push(WINDOWS_UCRT_FLAG.clone()) }
     for f in REPRO_COMP_DIR_FLAGS { out.push(f.clone()) }
     if p.is_coff() { out.push(COFF_ZERO_TIMESTAMP_FLAG.clone()) }
-    if p.is_psp() {
+    if p.is_psp() || (p.arch is compiler.TargetArch.Mips32 && p.mips_features().single_float_only) {
         for f in PSP_CLANG_FLAGS { out.push(f.clone()) }
     }
     out

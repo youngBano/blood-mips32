@@ -56,6 +56,8 @@ pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP
 pub const ANDROID_ARM64: Target = Target { spec: .Android }
 /// Generic bare-metal little-endian MIPS32r2 (`mipsel-unknown-none`).
 pub const MIPSEL_NONE: Target = Target { spec: compiler.TargetSpec.mips32(.None) }
+/// Flat bare-metal Allegrex (MIPS32 Allegrex, O32 ABI, single-float COP1, Os.None, zero PRX metadata).
+pub const ALLEGREX_NONE: Target = Target { spec: compiler.TargetSpec.mips32(.AllegrexNone) }
 /// Sony PSP user mode (MIPS32 Allegrex, O32 ABI, single-float COP1, PRX-compatible ELF32).
 pub const PSP_MIPS32: Target = Target { spec: compiler.TargetSpec.mips32(.PspUser) }
 /// Sony PSP kernel mode (MIPS32 Allegrex, `mod_attribute = 0x1000`, KSEG1 MMIO enabled).

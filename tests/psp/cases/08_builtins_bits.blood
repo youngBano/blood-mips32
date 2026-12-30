@@ -8,35 +8,35 @@ priv extern service PspHarness {
     fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
 }
 
-priv fn tz32(x: u32) -> u32 { x.trailing_zeros() }
-priv fn tz16(x: u16) -> u16 { x.trailing_zeros() }
-priv fn tz8(x: u8) -> u8 { x.trailing_zeros() }
-priv fn tz64(x: u64) -> u64 { x.trailing_zeros() }
+priv fn tz32(x: u32) -> u32 { std.u32.black_box(x).trailing_zeros() }
+priv fn tz16(x: u16) -> u16 { std.u16.black_box(x).trailing_zeros() }
+priv fn tz8(x: u8) -> u8 { std.u8.black_box(x).trailing_zeros() }
+priv fn tz64(x: u64) -> u64 { std.u64.black_box(x).trailing_zeros() }
 
-priv fn lz32(x: u32) -> u32 { x.leading_zeros() }
-priv fn lz16(x: u16) -> u16 { x.leading_zeros() }
-priv fn lz8(x: u8) -> u8 { x.leading_zeros() }
-priv fn lz64(x: u64) -> u64 { x.leading_zeros() }
+priv fn lz32(x: u32) -> u32 { std.u32.black_box(x).leading_zeros() }
+priv fn lz16(x: u16) -> u16 { std.u16.black_box(x).leading_zeros() }
+priv fn lz8(x: u8) -> u8 { std.u8.black_box(x).leading_zeros() }
+priv fn lz64(x: u64) -> u64 { std.u64.black_box(x).leading_zeros() }
 
-priv fn bswap16(x: u16) -> u16 { x.swap_bytes() }
-priv fn bswap32(x: u32) -> u32 { x.swap_bytes() }
-priv fn bswap64(x: u64) -> u64 { x.swap_bytes() }
+priv fn bswap16(x: u16) -> u16 { std.u16.black_box(x).swap_bytes() }
+priv fn bswap32(x: u32) -> u32 { std.u32.black_box(x).swap_bytes() }
+priv fn bswap64(x: u64) -> u64 { std.u64.black_box(x).swap_bytes() }
 
-priv fn pop32(x: u32) -> u32 { x.popcount() }
-priv fn pop64(x: u64) -> u64 { x.popcount() }
+priv fn pop32(x: u32) -> u32 { std.u32.black_box(x).popcount() }
+priv fn pop64(x: u64) -> u64 { std.u64.black_box(x).popcount() }
 
-priv fn mulhi32(a: u32, b: u32) -> u32 { a.mul_hi(b) }
-priv fn mulhi64(a: u64, b: u64) -> u64 { a.mul_hi(b) }
+priv fn mulhi32(a: u32, b: u32) -> u32 { std.u32.black_box(a).mul_hi(std.u32.black_box(b)) }
+priv fn mulhi64(a: u64, b: u64) -> u64 { std.u64.black_box(a).mul_hi(std.u64.black_box(b)) }
 
-priv fn ror32(x: u32, n: u32) -> u32 { x.rotate_right(n) }
-priv fn rol32(x: u32, n: u32) -> u32 { x.rotate_left(n) }
-priv fn ror64(x: u64, n: u64) -> u64 { x.rotate_right(n) }
-priv fn rol64(x: u64, n: u64) -> u64 { x.rotate_left(n) }
+priv fn ror32(x: u32, n: u32) -> u32 { std.u32.black_box(x).rotate_right(std.u32.black_box(n)) }
+priv fn rol32(x: u32, n: u32) -> u32 { std.u32.black_box(x).rotate_left(std.u32.black_box(n)) }
+priv fn ror64(x: u64, n: u64) -> u64 { std.u64.black_box(x).rotate_right(std.u64.black_box(n)) }
+priv fn rol64(x: u64, n: u64) -> u64 { std.u64.black_box(x).rotate_left(std.u64.black_box(n)) }
 
-priv fn addc32(a: u32, b: u32, c: bool) -> (u32, bool) { a.carrying_add(b, c) }
-priv fn subb32(a: u32, b: u32, c: bool) -> (u32, bool) { a.borrowing_sub(b, c) }
-priv fn addc64(a: u64, b: u64, c: bool) -> (u64, bool) { a.carrying_add(b, c) }
-priv fn subb64(a: u64, b: u64, c: bool) -> (u64, bool) { a.borrowing_sub(b, c) }
+priv fn addc32(a: u32, b: u32, c: bool) -> (u32, bool) { std.u32.black_box(a).carrying_add(std.u32.black_box(b), c) }
+priv fn subb32(a: u32, b: u32, c: bool) -> (u32, bool) { std.u32.black_box(a).borrowing_sub(std.u32.black_box(b), c) }
+priv fn addc64(a: u64, b: u64, c: bool) -> (u64, bool) { std.u64.black_box(a).carrying_add(std.u64.black_box(b), c) }
+priv fn subb64(a: u64, b: u64, c: bool) -> (u64, bool) { std.u64.black_box(a).borrowing_sub(std.u64.black_box(b), c) }
 
 priv fn fold64(x: u64) -> i32 {
     let lo: u32 = (x & 0xFFFF_FFFFu64).to_u32()

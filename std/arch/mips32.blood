@@ -1,0 +1,119 @@
+/// Bare-metal MIPS32 and Allegrex architecture intrinsics.
+///
+/// Privileged operations (`mfc0`, `mtc0`, `eret`, `mfic`, `mtic`) are rejected at compile time
+/// on unprivileged targets (`PspUser`) and permitted only on kernel (`PspKernel`) or bare-metal
+/// (`Os.None`) targets. `mfic` and `mtic` additionally require `MipsFeatures.has_allegrex_ext`.
+namespace std.arch.mips32;
+
+/// Allegrex I-cache Hit Invalidate (`cache 0x08, 0(addr)`).
+pub const CACHE_ICACHE_HIT_INV: u32 = 0x08u32
+/// Allegrex D-cache Hit Invalidate (`cache 0x19, 0(addr)`).
+pub const CACHE_DCACHE_HIT_INV: u32 = 0x19u32
+/// Allegrex D-cache Hit Writeback (`cache 0x1A, 0(addr)`).
+pub const CACHE_DCACHE_HIT_WB: u32 = 0x1Au32
+/// Allegrex D-cache Hit Writeback Invalidate (`cache 0x1B, 0(addr)`).
+pub const CACHE_DCACHE_HIT_WB_INV: u32 = 0x1Bu32
+
+/// Standard MIPS32 CP0 register numbers (`rd` for `mfc0` / `mtc0`).
+pub const CP0_COUNT: u32  = 9u32
+pub const CP0_STATUS: u32 = 12u32
+pub const CP0_CAUSE: u32  = 13u32
+pub const CP0_EPC: u32    = 14u32
+
+priv fn raw_volatile_load_u8(addr: u64) -> u8 = @intrinsic("volatile_load_at");
+priv fn raw_volatile_load_u16(addr: u64) -> u16 = @intrinsic("volatile_load_at");
+priv fn raw_volatile_load_u32(addr: u64) -> u32 = @intrinsic("volatile_load_at");
+
+priv fn raw_volatile_store_u8(addr: u64, val: u8) = @intrinsic("volatile_store_at");
+priv fn raw_volatile_store_u16(addr: u64, val: u16) = @intrinsic("volatile_store_at");
+priv fn raw_volatile_store_u32(addr: u64, val: u32) = @intrinsic("volatile_store_at");
+
+/// Exact-width unelided volatile MMIO read from a 32-bit address (`lbu`).
+@inline
+pub fn volatile_load_u8(addr: u32) -> u8 needs { std.Unsafe } {
+    raw_volatile_load_u8(addr.to_u64())
+}
+
+/// Exact-width unelided volatile MMIO read from a 32-bit address (`lhu`).
+@inline
+pub fn volatile_load_u16(addr: u32) -> u16 needs { std.Unsafe } {
+    raw_volatile_load_u16(addr.to_u64())
+}
+
+/// Exact-width unelided volatile MMIO read from a 32-bit address (`lw`).
+@inline
+pub fn volatile_load_u32(addr: u32) -> u32 needs { std.Unsafe } {
+    raw_volatile_load_u32(addr.to_u64())
+}
+
+/// Exact-width unelided volatile MMIO read from a 32-bit address as two ordered little-endian
+/// 32-bit `lw` accesses (`addr` low word, `addr + 4` high word; MIPS32 has no 64-bit GPR load).
+@inline
+@overflow(wrap)
+pub fn volatile_load_u64(addr: u32) -> u64 needs { std.Unsafe } {
+    let lo = raw_volatile_load_u32(addr.to_u64()).to_u64()
+    let hi = raw_volatile_load_u32((addr + 4u32).to_u64()).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Exact-width unelided volatile MMIO write to a 32-bit address (`sb`).
+@inline
+pub fn volatile_store_u8(addr: u32, val: u8) needs { std.Unsafe } {
+    raw_volatile_store_u8(addr.to_u64(), val)
+}
+
+/// Exact-width unelided volatile MMIO write to a 32-bit address (`sh`).
+@inline
+pub fn volatile_store_u16(addr: u32, val: u16) needs { std.Unsafe } {
+    raw_volatile_store_u16(addr.to_u64(), val)
+}
+
+/// Exact-width unelided volatile MMIO write to a 32-bit address (`sw`).
+@inline
+pub fn volatile_store_u32(addr: u32, val: u32) needs { std.Unsafe } {
+    raw_volatile_store_u32(addr.to_u64(), val)
+}
+
+/// Exact-width unelided volatile MMIO write to a 32-bit address as two ordered little-endian
+/// 32-bit `sw` accesses (`addr` low word, `addr + 4` high word; MIPS32 has no 64-bit GPR store).
+@inline
+@overflow(wrap)
+pub fn volatile_store_u64(addr: u32, val: u64) needs { std.Unsafe } {
+    raw_volatile_store_u32(addr.to_u64(), (val & 0xFFFF_FFFFu64).to_u32())
+    raw_volatile_store_u32((addr + 4u32).to_u64(), (val >> 32u64).to_u32())
+}
+
+/// Full memory barrier (`sync` `0x0000_000F` on MIPS32; `fence seq_cst` on LLVM).
+@inline
+pub fn sync() {
+    std.sync.fence(std.sync.Ordering.SeqCst)
+}
+
+/// Execute `cache op, 0(addr)` (`op` must be a compile-time constant in `0..=31`).
+pub fn cache_op(op: u32, addr: u64) = @intrinsic("mips_cache_op");
+
+/// Execution hazard barrier: `ehb` on generic MIPS32r2, `nop; nop` on Allegrex/AllegrexMe.
+pub fn hazard_barrier() = @intrinsic("mips_hazard_barrier");
+
+/// Read CP0 register `(rd, sel)` (`rd` and `sel` must be compile-time constants).
+/// Privileged: rejected on `PspUser`.
+pub fn mfc0(rd: u32, sel: u32) -> u32 = @intrinsic("mips_mfc0");
+
+/// Write `val` to CP0 register `(rd, sel)` (`rd` and `sel` must be compile-time constants).
+/// Privileged: rejected on `PspUser`.
+pub fn mtc0(rd: u32, sel: u32, val: u32) = @intrinsic("mips_mtc0");
+
+/// Exception return (`eret`). Privileged: rejected on `PspUser`.
+pub fn eret() = @intrinsic("mips_eret");
+
+/// Allegrex `mfic`: read interrupt controller enable state. Privileged & Allegrex-only.
+pub fn mfic() -> u32 = @intrinsic("mips_mfic");
+
+/// Allegrex `mtic`: write interrupt controller enable state. Privileged & Allegrex-only.
+pub fn mtic(val: u32) = @intrinsic("mips_mtic");
+
+/// Read COP1 control register `fs` (e.g. `31` for FCSR; `fs` must be a compile-time constant).
+pub fn cfc1(fs: u32) -> u32 = @intrinsic("mips_cfc1");
+
+/// Write `val` to COP1 control register `fs` (e.g. `31` for FCSR; `fs` must be a compile-time constant).
+pub fn ctc1(fs: u32, val: u32) = @intrinsic("mips_ctc1");

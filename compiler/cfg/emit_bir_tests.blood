@@ -4829,3 +4829,127 @@ test "typed writer: offset_of defers padded @repr(C, nopad) structs while foldin
         assert got32.contains(err32) && got32.contains("before field `b`")
     }
 }
+
+test "mips32 write_mips_const_u8: folds literals and baked consts, rejects out-of-range, negative, and runtime vars" {
+    let fx = writer_fixture()
+    let unit_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Unit)
+    let u32_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .U32 })
+    let i32_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .I32 })
+    let u64_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Scalar { scalar: .U64 })
+
+    // Attach baked consts:
+    //   def 10 -> u32 0x1A (valid cache op)
+    //   def 11 -> u32 9    (valid CP0 rd)
+    //   def 12 -> u32 3    (valid CP0 sel <= 7)
+    //   def 13 -> u32 32   (out-of-range for 0..=31)
+    //   def 14 -> u32 8    (out-of-range for CP0 sel 0..=7)
+    //   def 15 -> i32 -1   (negative signed const, 0xFFFF_FFFF)
+    let dummy_fn = compiler.BirFunction {
+        counted: .None, def: 0u32, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: unit_ty, slots: [], reg_types: [], blocks: [], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    let const_specs: Vec<(u32, u32, compiler.BirScalar, u64)> = [
+        (10u32, u32_ty, .U32, 0x1Au64),
+        (11u32, u32_ty, .U32, 9u64),
+        (12u32, u32_ty, .U32, 3u64),
+        (13u32, u32_ty, .U32, 32u64),
+        (14u32, u32_ty, .U32, 8u64),
+        (15u32, i32_ty, .I32, 0xFFFF_FFFFu64),
+    ]
+    for (def_id, ty_id, sc, bits) in const_specs {
+        let at = fx.env.module.baked.len().to_u32()
+        fx.env.module.baked.push(.Scalar { scalar: sc, bits })
+        fx.env.module.consts.push(compiler.BirConstDef {
+            def: def_id, ty: ty_id, init_fn: dummy_fn.clone(), value: .None, blob: .None,
+            baked: .Some(.Value { value: at }),
+        })
+    }
+
+    // Build ops defining temps 0..8:
+    //   t0: inline literal u32 0x19
+    //   t1: baked const 0x1A (def 10)
+    //   t2: baked const 9    (def 11)
+    //   t3: baked const 3    (def 12)
+    //   t4: baked const 32   (def 13, out of range for 0..=31)
+    //   t5: baked const 8    (def 14, out of range for sel 0..=7)
+    //   t6: baked const -1   (def 15, negative i32)
+    //   t7: runtime var (Op.Read)
+    //   t8: address u64
+    let op0 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(0), scalar: .Lit { bits: 0x19u64 }, args: [], traps: false })
+    let op1 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(1), scalar: .Const { target: .Slot { slot: 0 } }, args: [], traps: false })
+    let op2 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(2), scalar: .Const { target: .Slot { slot: 1 } }, args: [], traps: false })
+    let op3 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(3), scalar: .Const { target: .Slot { slot: 2 } }, args: [], traps: false })
+    let op4 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(4), scalar: .Const { target: .Slot { slot: 3 } }, args: [], traps: false })
+    let op5 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(5), scalar: .Const { target: .Slot { slot: 4 } }, args: [], traps: false })
+    let op6 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(6), scalar: .Const { target: .Slot { slot: 5 } }, args: [], traps: false })
+    let _op7 = writer_op(mut fx, .Read { dst: blood.Ordinal.of(7), site: blood.Ordinal.of(0) })
+    let _op8 = writer_op(mut fx, .Pure { dst: blood.Ordinal.of(8), scalar: .Lit { bits: 0x4000_0000u64 }, args: [], traps: false })
+    let _ = op0
+    fx.env.const_refs.insert(op1, 10u32)
+    fx.env.const_refs.insert(op2, 11u32)
+    fx.env.const_refs.insert(op3, 12u32)
+    fx.env.const_refs.insert(op4, 13u32)
+    fx.env.const_refs.insert(op5, 14u32)
+    fx.env.const_refs.insert(op6, 15u32)
+
+    let oi: OpId = blood.Ordinal.of(fx.graph.ops.rows.len())
+    let no_targs: Vec<blood.TyId> = []
+    let orig: Option<u32> = .Some(1)
+    let regs: Vec<u32> = [u32_ty, u32_ty, u32_ty, u32_ty, u32_ty, u32_ty, i32_ty, u32_ty, u64_ty, unit_ty, u32_ty]
+    let memo = LayoutMemos {}
+
+    // 1. Inline literal works for MipsCacheOp.
+    let out: Vec<compiler.BirInst> = []
+    let args_lit: Vec<Arg> = [.Temp { temp: blood.Ordinal.of(0) }, .Temp { temp: blood.Ordinal.of(8) }]
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 9, args: args_lit, type_args: no_targs, regs, origin: orig }, .MipsCacheOp, mut memo, mut out)?
+    assert out.len() == 2 && out[0].op is .MipsArch { kind: .CacheOp, imm0: 0x19u8, imm1: 0u8, .. }
+
+    // 2. Named baked const works for MipsCacheOp (0x1A).
+    out.clear()
+    let args_const: Vec<Arg> = [.Temp { temp: blood.Ordinal.of(1) }, .Temp { temp: blood.Ordinal.of(8) }]
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 9, args: args_const, type_args: no_targs, regs, origin: orig }, .MipsCacheOp, mut memo, mut out)?
+    assert out.len() == 2 && out[0].op is .MipsArch { kind: .CacheOp, imm0: 0x1Au8, imm1: 0u8, .. }
+
+    // 3. Named baked consts work for MipsMfc0 (rd=9, sel=3).
+    out.clear()
+    let args_mfc0: Vec<Arg> = [.Temp { temp: blood.Ordinal.of(2) }, .Temp { temp: blood.Ordinal.of(3) }]
+    write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 10, args: args_mfc0, type_args: no_targs, regs, origin: orig }, .MipsMfc0, mut memo, mut out)?
+    assert out.len() == 1 && out[0].op is .MipsArch { kind: .Mfc0, imm0: 9u8, imm1: 3u8, .. }
+
+    // 4. Out-of-range cache op (32 > 31) rejected.
+    let bad_cache: Vec<Arg> = [.Temp { temp: blood.Ordinal.of(4) }, .Temp { temp: blood.Ordinal.of(8) }]
+    out.clear()
+    assert try {
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 9, args: bad_cache, type_args: no_targs, regs, origin: orig }, .MipsCacheOp, mut memo, mut out)?
+        false
+    } catch { WriteGap.Shape => true, _ => ? }
+
+    // 5. Out-of-range CP0 sel (8 > 7) rejected.
+    let bad_sel: Vec<Arg> = [.Temp { temp: blood.Ordinal.of(2) }, .Temp { temp: blood.Ordinal.of(5) }]
+    out.clear()
+    assert try {
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 10, args: bad_sel, type_args: no_targs, regs, origin: orig }, .MipsMfc0, mut memo, mut out)?
+        false
+    } catch { WriteGap.Shape => true, _ => ? }
+
+    // 6. Negative signed const (-1i32) rejected.
+    let bad_neg: Vec<Arg> = [.Temp { temp: blood.Ordinal.of(6) }, .Temp { temp: blood.Ordinal.of(8) }]
+    out.clear()
+    assert try {
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 9, args: bad_neg, type_args: no_targs, regs, origin: orig }, .MipsCacheOp, mut memo, mut out)?
+        false
+    } catch { WriteGap.Shape => true, _ => ? }
+
+    // 7. Runtime variable (Op.Read) rejected.
+    let bad_rt: Vec<Arg> = [.Temp { temp: blood.Ordinal.of(7) }, .Temp { temp: blood.Ordinal.of(8) }]
+    out.clear()
+    assert try {
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 9, args: bad_rt, type_args: no_targs, regs, origin: orig }, .MipsCacheOp, mut memo, mut out)?
+        false
+    } catch { WriteGap.Shape => true, _ => ? }
+}

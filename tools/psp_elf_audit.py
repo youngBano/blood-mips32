@@ -21,6 +21,7 @@ ELF_MAGIC = b"\x7fELF"
 ELFCLASS32 = 1
 ELFDATA2LSB = 1
 ET_REL = 1
+ET_EXEC = 2
 EM_MIPS = 8
 
 # MIPS e_flags
@@ -84,7 +85,7 @@ class AuditResult:
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     allegrex_ops: Dict[str, int] = field(
-        default_factory=lambda: {"max": 0, "min": 0, "wsbw": 0, "bitrev": 0}
+        default_factory=lambda: {"max": 0, "min": 0, "wsbw": 0, "bitrev": 0, "mfic": 0, "mtic": 0}
     )
 
     @property
@@ -161,6 +162,11 @@ def _classify_allegrex_op(word: int) -> Optional[str]:
             return "wsbw"
         if shamt == 0x14:
             return "bitrev"
+    if op == 0x1C and rs == 0 and ((word >> 11) & 0x1F) == 0 and shamt == 0:
+        if funct == 0x24:
+            return "mfic"
+        if funct == 0x26:
+            return "mtic"
     return None
 
 
@@ -175,7 +181,7 @@ def _is_fpu_or_vfpu_instruction(word: int) -> Optional[str]:
     if op == 0x13:
         return "COP1X instruction (forbidden by --forbid-fpu)"
     # Allegrex VFPU opcodes (COP2 / lv.s / lv.q / sv.s / sv.q / vprefix / vfpu0..7)
-    if op in (0x12, 0x18, 0x19, 0x1A, 0x1B, 0x32, 0x36, 0x3A, 0x3E, 0x37, 0x3F):
+    if op in (0x12, 0x18, 0x19, 0x1A, 0x1B, 0x32, 0x34, 0x36, 0x37, 0x3A, 0x3C, 0x3E, 0x3F):
         return f"VFPU instruction op=0x{op:02x} (forbidden by --forbid-fpu)"
     return None
 
@@ -225,8 +231,8 @@ def audit_bytes(
         res.errors.append(f"{label}: expected ELFCLASS32 (1), got {e_ident[4]}")
     if e_ident[5] != ELFDATA2LSB:
         res.errors.append(f"{label}: expected ELFDATA2LSB (1), got {e_ident[5]}")
-    if e_type != ET_REL:
-        res.errors.append(f"{label}: expected ET_REL (1), got {e_type}")
+    if e_type not in (ET_REL, ET_EXEC):
+        res.errors.append(f"{label}: expected ET_REL (1) or ET_EXEC (2), got {e_type}")
     if e_machine != EM_MIPS:
         res.errors.append(f"{label}: expected EM_MIPS (8), got {e_machine}")
     if e_version != 1:
@@ -459,6 +465,8 @@ def _build_synthetic_elf32(
     use_rela: bool = False,
     bad_symtab_sh_info: Optional[int] = None,
     add_sdata: bool = False,
+    extra_undef_syms: Sequence[str] = (),
+    extra_sections: Sequence[Tuple[str, bytes, int]] = (),  # (name, data, sh_addralign)
 ) -> bytes:
     text_bytes = b"".join(struct.pack("<I", w) for w in text_words)
     if use_rela:
@@ -470,17 +478,25 @@ def _build_synthetic_elf32(
             struct.pack("<II", off, (sym << 8) | rtype) for off, sym, rtype in relocs
         )
 
-    # .strtab: \0blood_test_main\0ext_sym\0
-    strtab = b"\x00blood_test_main\x00ext_sym\x00"
+    # .strtab: \0blood_test_main\0ext_sym\0...
+    strtab_ba = bytearray(b"\x00blood_test_main\x00ext_sym\x00")
     sym_name_main = 1
     sym_name_ext = 1 + len(b"blood_test_main") + 1
+    extra_sym_offs = []
+    for s in extra_undef_syms:
+        extra_sym_offs.append(len(strtab_ba))
+        strtab_ba.extend(s.encode("ascii") + b"\x00")
+    strtab = bytes(strtab_ba)
 
-    # .symtab: [0]=UNDEF, [1]=blood_test_main (GLOBAL), [2]=ext_sym (GLOBAL UNDEF)
-    symtab = (
+    # .symtab: [0]=UNDEF, [1]=blood_test_main (GLOBAL), [2]=ext_sym (GLOBAL UNDEF), ...
+    symtab_ba = bytearray(
         b"\x00" * 16
         + struct.pack("<IIIBBH", sym_name_main, 0, len(text_bytes), (STB_GLOBAL << 4) | 2, 0, 1)
         + struct.pack("<IIIBBH", sym_name_ext, 0, 0, (STB_GLOBAL << 4) | 0, 0, 0)
     )
+    for so in extra_sym_offs:
+        symtab_ba.extend(struct.pack("<IIIBBH", so, 0, 0, (STB_GLOBAL << 4) | 0, 0, 0))
+    symtab = bytes(symtab_ba)
     symtab_sh_info = 1 if bad_symtab_sh_info is None else bad_symtab_sh_info
 
     rel_name = b".rela.text" if use_rela else b".rel.text"
@@ -497,6 +513,7 @@ def _build_synthetic_elf32(
     n_strtab = add_shname(b".strtab")
     n_shstrtab = add_shname(b".shstrtab")
     n_sdata = add_shname(b".sdata") if add_sdata else 0
+    extra_sec_names = [add_shname(nm.encode("ascii")) for nm, _, _ in extra_sections]
 
     def align4(v: int) -> int:
         return (v + 3) & ~3
@@ -516,6 +533,7 @@ def _build_synthetic_elf32(
     off_strtab = append_sec(strtab)
     off_shstrtab = append_sec(bytes(shstrtab))
     off_sdata = append_sec(b"\x00" * 4) if add_sdata else 0
+    extra_sec_offs = [append_sec(sdata) for _, sdata, _ in extra_sections]
 
     pad = align4(len(buf)) - len(buf)
     buf.extend(b"\x00" * pad)
@@ -542,6 +560,8 @@ def _build_synthetic_elf32(
     ]
     if add_sdata:
         shdrs.append((n_sdata, SHT_PROGBITS, SHF_ALLOC, 0, off_sdata, 4, 0, 0, 4, 0))
+    for i, (_nm, sdata, salign) in enumerate(extra_sections):
+        shdrs.append((extra_sec_names[i], SHT_PROGBITS, SHF_ALLOC, 0, extra_sec_offs[i], len(sdata), 0, 0, salign, 0))
 
     for sh in shdrs:
         buf.extend(struct.pack(SHDR_FMT, *sh))
@@ -587,7 +607,7 @@ def run_self_test() -> int:
     )
     r = audit_bytes(valid, "valid")
     assert r.ok, f"valid failed: {r.errors}"
-    assert r.allegrex_ops == {"max": 1, "min": 1, "wsbw": 1, "bitrev": 1}, r.allegrex_ops
+    assert r.allegrex_ops == {"max": 1, "min": 1, "wsbw": 1, "bitrev": 1, "mfic": 0, "mtic": 0}, r.allegrex_ops
     cases.append(("valid_minimal_and_allegrex_ops", True))
 
     # 2. SHT_RELA rejected
@@ -657,6 +677,81 @@ def run_self_test() -> int:
     r = audit_bytes(_build_synthetic_elf32(), "align", min_section_align={".text": 64})
     assert not r.ok and any("sh_addralign" in e for e in r.errors), r.errors
     cases.append(("min_section_align", True))
+
+    # 15. Bare-metal privileged/cache/sync/mfic/mtic ops pass --forbid-fpu
+    bm_words = [
+        0xBC9A0000,  # cache 0x1A, 0($a0)
+        0x0000000F,  # sync
+        0x40026000,  # mfc0 $v0, $12, 0
+        0x40846000,  # mtc0 $a0, $12, 0
+        0x42000018,  # eret
+        0x70180024,  # mfic $t8
+        0x70000026,  # mtic $zero
+        0x03E00008,  # jr $ra
+        0x00000000,  # nop
+    ]
+    r = audit_bytes(_build_synthetic_elf32(text_words=bm_words), "bare_metal_ops", forbid_fpu=True)
+    assert r.ok, f"bare_metal_ops failed: {r.errors}"
+    assert r.allegrex_ops["mfic"] == 1 and r.allegrex_ops["mtic"] == 1, r.allegrex_ops
+    cases.append(("bare_metal_cache_sync_cp0_mfic_mtic_pass_forbid_fpu", True))
+
+    # 16. cfc1 / ctc1 pass default audit and are flagged as COP1 under --forbid-fpu
+    fcsr_words = [0x4442F800, 0x44C4F800, 0x03E00008, 0x00000000]  # cfc1 $v0,$31; ctc1 $a0,$31
+    r_ok = audit_bytes(_build_synthetic_elf32(text_words=fcsr_words), "fcsr_ok", forbid_fpu=False)
+    assert r_ok.ok, f"fcsr_ok failed: {r_ok.errors}"
+    r_bad = audit_bytes(_build_synthetic_elf32(text_words=fcsr_words), "fcsr_forbid", forbid_fpu=True)
+    assert not r_bad.ok and any("--forbid-fpu" in e for e in r_bad.errors), r_bad.errors
+    cases.append(("cfc1_ctc1_flagged_by_forbid_fpu", True))
+
+    # 17. --forbid-fpu catches full COP1 (0x11/0x31/0x35/0x39/0x3D/0x13) and Allegrex VFPU/COP2 matrix
+    # (0x12 COP2, 0x18/0x19/0x1B/0x34/0x37/0x3C VFPU compute, 0x32/0x36/0x3A/0x3E lv.s/lv.q/sv.s/sv.q)
+    fpu_vfpu_cases = [
+        ("cop1_mfc1", 0x44020000),   # op=0x11 mfc1 $v0, $f0
+        ("cop1_mtc1", 0x44840000),   # op=0x11 mtc1 $a0, $f0
+        ("cop1_lwc1", 0xC4800000),   # op=0x31 lwc1 $f0, 0($a0)
+        ("cop1_ldc1", 0xD4800000),   # op=0x35 ldc1 $f0, 0($a0)
+        ("cop1_swc1", 0xE4800000),   # op=0x39 swc1 $f0, 0($a0)
+        ("cop1_sdc1", 0xF4800000),   # op=0x3D sdc1 $f0, 0($a0)
+        ("cop1x",     0x4C000000),   # op=0x13 COP1X
+        ("cop2_mfv",  0x48620000),   # op=0x12 COP2 mfv/mtv/bvf/bvt
+        ("vfpu_0",    0x60000000),   # op=0x18 VFPU0
+        ("vfpu_1",    0x64000000),   # op=0x19 VFPU1
+        ("vfpu_3",    0x6C000000),   # op=0x1B VFPU3
+        ("vfpu_lvs",  0xC8800000),   # op=0x32 lv.s
+        ("vfpu_4",    0xD0000000),   # op=0x34 VFPU4
+        ("vfpu_lvq",  0xD8800000),   # op=0x36 lv.q
+        ("vfpu_6",    0xDC000000),   # op=0x37 VFPU6 / vpfxs
+        ("vfpu_svs",  0xE8800000),   # op=0x3A sv.s
+        ("vfpu_5",    0xF0000000),   # op=0x3C VFPU5
+        ("vfpu_svq",  0xF8800000),   # op=0x3E sv.q
+    ]
+    for cname, word in fpu_vfpu_cases:
+        rf = audit_bytes(_build_synthetic_elf32(text_words=[word, 0x03E00008, 0]), cname, forbid_fpu=True)
+        assert not rf.ok and any("--forbid-fpu" in e for e in rf.errors), f"{cname}: {rf.errors}"
+    cases.append(("forbid_fpu_cop1_and_vfpu_matrix", True))
+
+    # 18. --forbid-soft-fp64 catches __adddf3, __unorddf2, fmod, sqrt, floor, ceil, trunc
+    for sym in ("__adddf3", "__unorddf2", "__eqdf2", "fmod", "sqrt", "floor", "ceil", "trunc"):
+        rs = audit_bytes(_build_synthetic_elf32(extra_undef_syms=[sym]), sym, forbid_soft_fp64=True)
+        assert not rs.ok and any(sym in e and "--forbid-soft-fp64" in e for e in rs.errors), f"{sym}: {rs.errors}"
+    cases.append(("forbid_soft_fp64_symbol_matrix", True))
+
+    # 19. --min-section-align .dma_buf=64 rejects missing .dma_buf AND align=32, passes align=64
+    r_miss = audit_bytes(_build_synthetic_elf32(), "dma_missing", min_section_align={".dma_buf": 64})
+    assert not r_miss.ok and any("not found" in e for e in r_miss.errors), r_miss.errors
+    r_32 = audit_bytes(
+        _build_synthetic_elf32(extra_sections=[(".dma_buf", b"\x00" * 16, 32)]),
+        "dma_32",
+        min_section_align={".dma_buf": 64},
+    )
+    assert not r_32.ok and any("sh_addralign=32" in e for e in r_32.errors), r_32.errors
+    r_64 = audit_bytes(
+        _build_synthetic_elf32(extra_sections=[(".dma_buf", b"\x00" * 16, 64)]),
+        "dma_64",
+        min_section_align={".dma_buf": 64},
+    )
+    assert r_64.ok, f"dma_64 failed: {r_64.errors}"
+    cases.append(("min_section_align_missing_32_64", True))
 
     for name, _ in cases:
         print(f"  [PASS] {name}")

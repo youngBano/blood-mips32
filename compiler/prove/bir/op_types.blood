@@ -954,7 +954,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
             }
         }
         // Ops with no operand contract: a control marker or a fail step names no register.
-        compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd | compiler.BirOp.TraceFail { .. } => ()
+        compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd | compiler.BirOp.TraceFail { .. } | compiler.BirOp.MipsArch { .. } => ()
         // `HostIo` is retired surface: no producer emits it and the VM refuses it, so a module that
         // carries one is malformed wire rather than merely unemitted code.
         compiler.BirOp.HostIo { .. } => fail compiler.InvalidBir { rule: compiler.VerifyRule.Target }

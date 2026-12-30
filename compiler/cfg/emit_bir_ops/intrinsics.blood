@@ -87,7 +87,9 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.RtBufFromParts
         | blood.intrinsics.IntrinsicId.RtSlicePtr | blood.intrinsics.IntrinsicId.RtSliceMutAt | blood.intrinsics.IntrinsicId.RtBindBorrow
         | .VolatileLoadAt | .VolatileStoreAt
-        | .ForkOpen | .ForkSeal | .ForkReadToken | .ForkPublish | .ForkDropBox => .Rt
+        | .ForkOpen | .ForkSeal | .ForkReadToken | .ForkPublish | .ForkDropBox
+        | .MipsCacheOp | .MipsHazardBarrier | .MipsMfc0 | .MipsMtc0 | .MipsEret
+        | .MipsMfic | .MipsMtic | .MipsCfc1 | .MipsCtc1 => .Rt
         blood.intrinsics.IntrinsicId.AtomicAddr | blood.intrinsics.IntrinsicId.AtomicCompareExchange
         | blood.intrinsics.IntrinsicId.AtomicCompareExchangeAt
         | blood.intrinsics.IntrinsicId.AtomicFence | blood.intrinsics.IntrinsicId.AtomicFetchAdd
@@ -99,6 +101,55 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.AtomicStore | blood.intrinsics.IntrinsicId.AtomicStoreAt
         | blood.intrinsics.IntrinsicId.AtomicSwap | blood.intrinsics.IntrinsicId.AtomicSwapAt => IntrFamily.Atomic
     }
+}
+
+/// Validates a compile-time integer immediate (`bits` of `scalar`) against `0..=max_val`,
+/// rejecting floats, negative signed values, and out-of-range values before narrowing to `u8`.
+priv fn mips_checked_imm_u8(scalar: compiler.BirScalar, bits: u64, max_val: u64) -> u8 fails { WriteGap } {
+    if compiler.is_float(scalar) { fail .Shape }
+    if compiler.is_signed_int(scalar) {
+        let w = compiler.bit_width(scalar)
+        if w == 0u64 || w > 64u64 || ((bits >> (w - 1u64)) & 1u64) != 0u64 { fail .Shape }
+    }
+    if bits > max_val { fail .Shape }
+    bits.to_u8()
+}
+
+/// Reads a compile-time `u8` immediate in `0..=max_val` from an inline literal or named `const`
+/// temp strictly before `ctx.oi`. Rejects runtime variables, negative values, and out-of-range
+/// immediates.
+priv fn write_mips_const_u8(ctx: IntrinsicCtx, arg: Arg, max_val: u64) -> u8 fails { WriteGap } {
+    let .Temp { temp } = arg else { fail .Shape }
+    let cur = blood.Ordinal.index(ctx.oi)
+    let len = ctx.g.ops.rows.len()
+    let k = if cur < len { cur } else { len }
+    while k > 0 {
+        k -= 1
+        if ctx.g.ops.rows[k].defined_temp() is .Some(dst) && dst == temp {
+            match ctx.g.ops.rows[k] {
+                .Pure { scalar: .Lit { bits }, args: pa, .. } => {
+                    if pa.len() != 0 { fail .Shape }
+                    let rty = write_reg_ty(ctx.env, ctx.regs, write_id(temp))?
+                    let .Scalar { scalar } = ctx.env.module.types[rty.to_u64()] else { fail .Shape }
+                    return mips_checked_imm_u8(scalar, bits, max_val)?
+                }
+                .Pure { scalar: .Const { .. }, args: pa, .. } => {
+                    if pa.len() != 0 { fail .Shape }
+                    let def_hash = ctx.env.const_refs.lookup(blood.Ordinal.of(k)) ?? fail .Shape
+                    let c_idx: Option<u64> = for ci: u64 in 0..ctx.env.module.consts.len() {
+                        if ctx.env.module.consts[ci].def == def_hash { break .Some(ci) }
+                    } else { .None }
+                    let .Some(ci) = c_idx else { fail .Shape }
+                    let .Some(compiler.BirConstValue.Value { value: at }) = ctx.env.module.consts[ci].baked else { fail .Shape }
+                    if at.to_u64() >= ctx.env.module.baked.len() { fail .Shape }
+                    let compiler.BirConstNode.Scalar { scalar, bits } = ctx.env.module.baked[at.to_u64()] else { fail .Shape }
+                    return mips_checked_imm_u8(scalar, bits, max_val)?
+                }
+                _ => fail .Shape
+            }
+        }
+    }
+    fail .Shape
 }
 
 /// Reads the `u64` field-index literal defining `ctx.args[0]` strictly before `ctx.oi`.
@@ -809,6 +860,50 @@ priv fn write_rt_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.IntrinsicId,
         blood.intrinsics.IntrinsicId.WakeAllU32 => { write_unit_after(compiler.BirOp.Park { op: compiler.ParkOp.WakeAll, addr: write_arg(ctx.args[0])?, expected: Option.None }, dst, origin, mut out); return }
         .ForkOpen | .ForkSeal | .ForkReadToken | .ForkPublish | .ForkDropBox => {
             write_fork_intrinsic(ctx, row, mut out)?
+            return
+        }
+        .MipsCacheOp => {
+            let op_imm = write_mips_const_u8(ctx, ctx.args[0], 31u64)?
+            let addr = write_arg(ctx.args[1])?
+            write_unit_after(compiler.BirOp.MipsArch { dst: Option.None, kind: .CacheOp, args: [addr], imm0: op_imm, imm1: 0u8 }, dst, origin, mut out)
+            return
+        }
+        .MipsHazardBarrier => {
+            write_unit_after(compiler.BirOp.MipsArch { dst: Option.None, kind: .HazardBarrier, args: [], imm0: 0u8, imm1: 0u8 }, dst, origin, mut out)
+            return
+        }
+        .MipsMfc0 => {
+            let rd = write_mips_const_u8(ctx, ctx.args[0], 31u64)?
+            let sel = write_mips_const_u8(ctx, ctx.args[1], 7u64)?
+            compiler.BirOp.MipsArch { dst: Option.Some(dst), kind: .Mfc0, args: [], imm0: rd, imm1: sel }
+        }
+        .MipsMtc0 => {
+            let rd = write_mips_const_u8(ctx, ctx.args[0], 31u64)?
+            let sel = write_mips_const_u8(ctx, ctx.args[1], 7u64)?
+            let val = write_arg(ctx.args[2])?
+            write_unit_after(compiler.BirOp.MipsArch { dst: Option.None, kind: .Mtc0, args: [val], imm0: rd, imm1: sel }, dst, origin, mut out)
+            return
+        }
+        .MipsEret => {
+            write_unit_after(compiler.BirOp.MipsArch { dst: Option.None, kind: .Eret, args: [], imm0: 0u8, imm1: 0u8 }, dst, origin, mut out)
+            return
+        }
+        .MipsMfic => {
+            compiler.BirOp.MipsArch { dst: Option.Some(dst), kind: .Mfic, args: [], imm0: 0u8, imm1: 0u8 }
+        }
+        .MipsMtic => {
+            let val = write_arg(ctx.args[0])?
+            write_unit_after(compiler.BirOp.MipsArch { dst: Option.None, kind: .Mtic, args: [val], imm0: 0u8, imm1: 0u8 }, dst, origin, mut out)
+            return
+        }
+        .MipsCfc1 => {
+            let fs = write_mips_const_u8(ctx, ctx.args[0], 31u64)?
+            compiler.BirOp.MipsArch { dst: Option.Some(dst), kind: .Cfc1, args: [], imm0: fs, imm1: 0u8 }
+        }
+        .MipsCtc1 => {
+            let fs = write_mips_const_u8(ctx, ctx.args[0], 31u64)?
+            let val = write_arg(ctx.args[1])?
+            write_unit_after(compiler.BirOp.MipsArch { dst: Option.None, kind: .Ctc1, args: [val], imm0: fs, imm1: 0u8 }, dst, origin, mut out)
             return
         }
         _ => fail WriteGap.Shape

@@ -937,7 +937,7 @@ priv fn qv2_binary_archived(
             try { std.sys.Fs.write(dest, bytes)? } catch {
                 why => fail HostRefusal { text: "failed to write object to $dest: $why" }
             }
-        } else if target.is_psp() {
+        } else if target.obj_format() is compiler.ObjFormat.Elf32Mips {
             try { blood.drive_core.link_psp_merge_relocatable(target, cc_path, link_objs, dest)? } catch {
                 blood.drive_core.LinkFault.Cc { stderr, .. } => fail HostRefusal { text: stderr }
                 _ => fail HostRefusal { text: "ld.lld -r failed for --emit=obj" }
@@ -1536,8 +1536,12 @@ fn qv2_artifacts(
         let .Build { out, dev, emit_ir, emit_obj, backend, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
-        // Direct non-LLVM native MIPS32 object emission: zero Clang/LLVM involvement.
-        if emit_obj && backend == "native" && compiler.target_from_triple(triple) is .Some(lt) && compiler.target_profile(lt).arch is compiler.TargetArch.Mips32 {
+        // Direct non-LLVM native MIPS32 object emission (and bare-metal/PRX ld.lld linking
+        // with optional `.S` companion files when `--emit=obj` is not set).
+        if backend == "native" && compiler.target_from_triple(triple) is .Some(lt) && compiler.target_profile(lt).arch is compiler.TargetArch.Mips32 {
+            let link_c_sources = root.native.c_sources.clone()
+            let link_include_dirs = root.native.include_dirs.clone()
+            let linputs = root.native.inputs.clone()
             prefetched = Map.new()
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
             let prog = try { cs.closed_with_link(root.product, link)? } catch {
@@ -1549,8 +1553,44 @@ fn qv2_artifacts(
             let obj_bytes = try { blood.emit.emit_mips32_native_object(prog, lt)? } catch {
                 ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
             }
-            try { std.sys.Fs.write(out, obj_bytes)? } catch {
-                why => fail HostRefusal { text: "failed to write native MIPS32 object to $out: $why" }
+            if emit_obj {
+                try { std.sys.Fs.write(out, obj_bytes)? } catch {
+                    why => fail HostRefusal { text: "failed to write native MIPS32 object to $out: $why" }
+                }
+                return .Built { text: "ok: built ${root.name} -> $out\n" }
+            }
+            let target_parsed = try { blood.drive_core.Target.parse(triple)? } catch {
+                _ => fail HostRefusal { text: "invalid MIPS32 target triple: $triple" }
+            }
+            let main_obj = "${out}.native.o"
+            try { std.sys.Fs.write(main_obj, obj_bytes)? } catch {
+                why => fail HostRefusal { text: "failed to write native MIPS32 object to $main_obj: $why" }
+            }
+            let objs: Vec<str> = [main_obj.clone()]
+            let asm_idx: u64 = 0u64
+            for src in link_c_sources {
+                if src.ends_with(".S") || src.ends_with(".s") {
+                    let asm_obj = "${out}.asm${asm_idx}.o"
+                    asm_idx += 1u64
+                    try { blood.drive_core.assemble_mips32_companion_asm(target_parsed, src, asm_obj.clone(), link_include_dirs.clone())? } catch {
+                        blood.drive_core.LinkFault.Cc { stderr, .. } => fail HostRefusal { text: "failed to assemble $src: $stderr" }
+                        _ => fail HostRefusal { text: "failed to assemble MIPS32 companion file $src" }
+                    }
+                    objs.push(asm_obj)
+                }
+            }
+            let plan = blood.drive_core.LinkPlan {
+                kind: env.shape.kind,
+                purpose: if dev { blood.drive_core.EmitPurpose.Dev } else { blood.drive_core.EmitPurpose.Release },
+                target: target_parsed,
+                objects: objs,
+                out_path: out.clone(),
+            }
+            let cc_env = std.text.trim(blood.drive_core.env_text("BLOOD_CC"))
+            let cc_prog = if cc_env != "" { cc_env } else { "clang" }
+            try { blood.drive_core.link_objects_with(plan, linputs, cc_prog)? } catch {
+                blood.drive_core.LinkFault.Cc { stderr, .. } => fail HostRefusal { text: stderr }
+                _ => fail HostRefusal { text: "ld.lld failed to link native MIPS32 output $out" }
             }
             return .Built { text: "ok: built ${root.name} -> $out\n" }
         }

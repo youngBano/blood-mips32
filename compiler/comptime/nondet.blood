@@ -9,7 +9,7 @@ priv fn nondet_op(op: compiler.BirOp) -> Option<str> {
         .BufPushWithinCap => .Some("op BufPushWithinCap: capacity-dependent push is not deterministic at comptime"),
         .CpuHas => .Some("op CpuHas: runtime CPU feature probe is not deterministic at comptime"),
         // The compiler's address space holds no device registers.
-        .VolatileLoad | .VolatileStore => .Some("op ${compiler.bir_op_name(op)}: device memory is not reachable at comptime"),
+        .VolatileLoad | .VolatileStore | .MipsArch => .Some("op ${compiler.bir_op_name(op)}: device memory is not reachable at comptime"),
         .Fork => .Some("op Fork: task fork is not deterministic at comptime"),
         _ => .None,
     }

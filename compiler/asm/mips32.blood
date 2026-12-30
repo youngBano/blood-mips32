@@ -479,6 +479,69 @@ pub fn mips_sync(mut a: Mips32Asm) {
     mips_emit_word(mut a, 0x0000_000Fu32)
 }
 
+/// `cache op, offset(base)` (`opcode = 0x2F`, `rs = base`, `rt = op`, `imm = offset`).
+/// Supports Allegrex D-cache / I-cache operations (`0x1A` Hit Writeback, `0x19` Hit Invalidate,
+/// `0x1B` Hit Writeback Invalidate, `0x08` I-cache Hit Invalidate).
+pub fn mips_cache(mut a: Mips32Asm, base: MipsReg, op: u8, offset: i16) {
+    mips_emit_word(mut a, mips_i(0x2Fu32, base.code(), op.to_u32() & 0x1Fu32, offset.to_i32().to_u32()))
+}
+
+/// Execution hazard barrier: `ehb` (`sll $zero, $zero, 3` = `0x0000_00C0`) on generic MIPS32r2,
+/// or `nop; nop` (two `0x0000_0000` words) on Allegrex / AllegrexMe.
+pub fn mips_hazard_barrier(mut a: Mips32Asm) {
+    if a.features.has_allegrex_ext {
+        mips_nop(mut a)
+        mips_nop(mut a)
+    } else {
+        mips_emit_word(mut a, 0x0000_00C0u32)
+    }
+}
+
+/// `mfc0 rt, rd, sel` (`COP0`, `rs = 0x00`, `funct = sel & 7`).
+pub fn mips_mfc0(mut a: Mips32Asm, rt: MipsReg, rd: u8, sel: u8) {
+    mips_emit_word(mut a, mips_r(0x10u32, 0x00u32, rt.code(), rd.to_u32() & 0x1Fu32, 0u32, sel.to_u32() & 0x07u32))
+}
+
+/// `mtc0 rt, rd, sel` (`COP0`, `rs = 0x04`, `funct = sel & 7`).
+pub fn mips_mtc0(mut a: Mips32Asm, rt: MipsReg, rd: u8, sel: u8) {
+    mips_emit_word(mut a, mips_r(0x10u32, 0x04u32, rt.code(), rd.to_u32() & 0x1Fu32, 0u32, sel.to_u32() & 0x07u32))
+}
+
+/// `eret` (`0x4200_0018`, exception return).
+pub fn mips_eret(mut a: Mips32Asm) {
+    mips_emit_word(mut a, 0x4200_0018u32)
+}
+
+/// Allegrex `mfic rt` (`0x7000_0024 | (rt << 16)`): read interrupt enable bit into `rt`.
+/// Gated on `features.has_allegrex_ext`.
+pub fn mips_mfic(mut a: Mips32Asm, rt: MipsReg) {
+    if a.features.has_allegrex_ext {
+        mips_emit_word(mut a, 0x7000_0024u32 | ((rt.code() & 0x1Fu32) << 16u32))
+    } else {
+        mips_break(mut a)
+    }
+}
+
+/// Allegrex `mtic rt` (`0x7000_0026 | (rt << 16)`): write interrupt enable bit from `rt`.
+/// Gated on `features.has_allegrex_ext`.
+pub fn mips_mtic(mut a: Mips32Asm, rt: MipsReg) {
+    if a.features.has_allegrex_ext {
+        mips_emit_word(mut a, 0x7000_0026u32 | ((rt.code() & 0x1Fu32) << 16u32))
+    } else {
+        mips_break(mut a)
+    }
+}
+
+/// `cfc1 rt, fs` (`COP1`, `rs = 0x02`): read COP1 control register `fs` (e.g. FCSR `$31`) into `rt`.
+pub fn mips_cfc1(mut a: Mips32Asm, rt: MipsReg, fs: u8) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x02u32, rt.code(), fs.to_u32() & 0x1Fu32, 0u32, 0u32))
+}
+
+/// `ctc1 rt, fs` (`COP1`, `rs = 0x06`): write `rt` to COP1 control register `fs` (e.g. FCSR `$31`).
+pub fn mips_ctc1(mut a: Mips32Asm, rt: MipsReg, fs: u8) {
+    mips_emit_word(mut a, mips_r(0x11u32, 0x06u32, rt.code(), fs.to_u32() & 0x1Fu32, 0u32, 0u32))
+}
+
 /// Define a 4-byte-aligned `.rodata` symbol with `bytes`.
 pub fn mips_define_rodata(mut a: Mips32Asm, name: str, bytes: [u8], kind: ObjSymKind = ObjSymKind.Local) {
     while (a.consts.len() & 3u64) != 0u64 { a.consts.push(0u8) }

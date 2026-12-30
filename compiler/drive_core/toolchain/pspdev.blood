@@ -76,3 +76,53 @@ pub fn link_psp_lld_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str,
     let _ = plan.kind
     out
 }
+
+/// Every argument after `ld.lld` for a flat bare-metal MIPS32 ELF32 link (`allegrex-none` /
+/// `mipsel-none`): zero PRX metadata, zero `psp_prx.ld`, linker-script-ready via `ld_flags`.
+pub fn link_mips32_bare_lld_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("-m")
+    out.push("elf32ltsmip")
+    out.push("--no-dynamic-linker")
+    out.push("-z")
+    out.push("norelro")
+    out.push("-o")
+    out.push(safe_arg_path(tmp))
+    out.push("@${rsp}")
+    for d in inputs.lib_dirs { out.push("-L${d}") }
+    for l in inputs.libs {
+        if link_optional_lib_name(l) is Option.None { out.push("-l${l}") }
+    }
+    for x in inputs.ld_flags { out.push(x.clone()) }
+    let _ = plan.kind
+    out
+}
+
+/// Argv for assembling a MIPS32/Allegrex `.S` companion file into an O32 `-G0` ELF32 `.o`
+/// using `BLOOD_CC` (defaulting to `clang`).
+pub fn mips32_assemble_s_argv(src_path: str, out_obj: str, include_dirs: Vec<str> = []) -> Vec<str> {
+    let out: Vec<str> = [
+        "-target", "mipsel-unknown-none",
+        "-march=mips2", "-mabi=32", "-msingle-float",
+        "-mno-abicalls", "-fno-pic", "-G0",
+        "-c",
+    ]
+    for d in include_dirs {
+        out.push("-I")
+        out.push(d.clone())
+    }
+    out.push(src_path.clone())
+    out.push("-o")
+    out.push(out_obj.clone())
+    out
+}
+
+/// Assemble a `.S` companion file for `ObjFormat.Elf32Mips` into `out_obj` using `BLOOD_CC`
+/// (or `clang` if unset). Zero hardcoded local paths.
+pub fn assemble_mips32_companion_asm(target: Target, src_path: str, out_obj: str, include_dirs: Vec<str> = []) needs { std.os.Libc } fails { LinkFault } {
+    let ov = std.text.trim(env_text("BLOOD_CC"))
+    let cc = if ov != "" { ov } else { "clang" }
+    let argv = mips32_assemble_s_argv(src_path, out_obj, include_dirs)
+    let cmd = link_cc_command(cc, argv, false)
+    run_link_command(cmd, target, out_obj)?
+}

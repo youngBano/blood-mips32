@@ -487,6 +487,57 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             let n = fresh_tmp(mut fe)
             emit_ir4(mut out, fe, "  %vsp_~n = inttoptr i64 ~0 to ptr\n  store volatile ~1 ~2, ptr %vsp_~n, align ~3\n", n, reg_ssa(fe, addr), ity, reg_ssa(fe, val), ir_id("", al))
         }
+        .MipsArch { dst, kind, args, imm0, imm1 } => {
+            let prof = target_profile(c.target)
+            if !(prof.arch is TargetArch.Mips32) {
+                fail BodyGap { reason: "mips32 arch intrinsic requires a MIPS32 target" }
+            }
+            let feats = prof.mips_features()
+            let is_priv = kind is MipsArchOp.Mfc0 | .Mtc0 | .Eret | .Mfic | .Mtic
+            if is_priv && !prof.allows_privileged_mips() {
+                fail BodyGap { reason: "privileged MIPS32 instruction rejected on unprivileged target" }
+            }
+            if (kind is MipsArchOp.Mfic | .Mtic) && !feats.has_allegrex_ext {
+                fail BodyGap { reason: "mfic/mtic requires Allegrex subtarget extensions" }
+            }
+            let n = fresh_tmp(mut fe)
+            match kind {
+                MipsArchOp.CacheOp => {
+                    emit_ir2(mut out, fe, "  %mcp_~n = trunc i64 ~0 to i32\n  call void asm sideeffect \".set push\\0A.set mips32r2\\0Acache ~1, 0($$0)\\0A.set pop\", \"r,~~{memory}\"(i32 %mcp_~n)\n", n, reg_ssa(fe, args[0]), ir_id("", imm0.to_u64()))
+                }
+                MipsArchOp.HazardBarrier => {
+                    if feats.has_allegrex_ext {
+                        emit_ir0(mut out, fe, "  call void asm sideeffect \"nop\\0Anop\", \"~~{memory}\"()\n", n)
+                    } else {
+                        emit_ir0(mut out, fe, "  call void asm sideeffect \".set push\\0A.set mips32r2\\0Aehb\\0A.set pop\", \"~~{memory}\"()\n", n)
+                    }
+                }
+                MipsArchOp.Mfc0 => {
+                    let dr = dst ?? fail BodyGap { reason: "mfc0 missing dst" }
+                    emit_ir3(mut out, fe, "  ~0 = call i32 asm sideeffect \".set push\\0A.set mips32r2\\0Amfc0 $$0, $$$$~1, ~2\\0A.set pop\", \"=r,~~{memory}\"()\n", n, reg_ssa(fe, dr), ir_id("", imm0.to_u64()), ir_id("", imm1.to_u64()))
+                }
+                MipsArchOp.Mtc0 => {
+                    emit_ir3(mut out, fe, "  call void asm sideeffect \".set push\\0A.set mips32r2\\0Amtc0 $$0, $$$$~1, ~2\\0A.set pop\", \"r,~~{memory}\"(i32 ~0)\n", n, reg_ssa(fe, args[0]), ir_id("", imm0.to_u64()), ir_id("", imm1.to_u64()))
+                }
+                MipsArchOp.Eret => {
+                    emit_ir0(mut out, fe, "  call void asm sideeffect \".set push\\0A.set mips32r2\\0Aeret\\0A.set pop\", \"~~{memory}\"()\n", n)
+                }
+                MipsArchOp.Mfic => {
+                    let dr = dst ?? fail BodyGap { reason: "mfic missing dst" }
+                    emit_ir1(mut out, fe, "  ~0 = call i32 asm sideeffect \".word 0x70020024\", \"={$$2},~~{memory}\"()\n", n, reg_ssa(fe, dr))
+                }
+                MipsArchOp.Mtic => {
+                    emit_ir1(mut out, fe, "  call void asm sideeffect \".word 0x70040026\", \"{$$4},~~{memory}\"(i32 ~0)\n", n, reg_ssa(fe, args[0]))
+                }
+                MipsArchOp.Cfc1 => {
+                    let dr = dst ?? fail BodyGap { reason: "cfc1 missing dst" }
+                    emit_ir2(mut out, fe, "  ~0 = call i32 asm sideeffect \"cfc1 $$0, $$$$~1\", \"=r,~~{memory}\"()\n", n, reg_ssa(fe, dr), ir_id("", imm0.to_u64()))
+                }
+                MipsArchOp.Ctc1 => {
+                    emit_ir2(mut out, fe, "  call void asm sideeffect \"ctc1 $$0, $$$$~1\", \"r,~~{memory}\"(i32 ~0)\n", n, reg_ssa(fe, args[0]), ir_id("", imm0.to_u64()))
+                }
+            }
+        }
         BirOp.Park { op: park_op, addr, expected } => {
             if target_is_wasm(c.target) { return }
             let n = fresh_tmp(mut fe)

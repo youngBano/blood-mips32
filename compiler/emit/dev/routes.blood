@@ -38,6 +38,7 @@ priv fn dev_route(op: compiler.BirOp) -> DevRoute {
         | .RtFree | .RtFreeGuarded | .RtTrap | .AtomicAddr | .SwapPlaces | .LendPlace
         | .BufIntoStr | .RtSliceFromParts | .RtBindBorrow | .RtBufFromParts | .TypeSize | .TargetOs
         | .RtSlicePtr => .Direct
+        .MipsArch => .UnsupportedOp
     }
 }
 priv fn dev_terminator(term: compiler.BirTerminator) -> DevRoute {

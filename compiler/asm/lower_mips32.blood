@@ -1301,7 +1301,7 @@ priv fn mips32_store_to_t7(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, re
 
 /// Lower one BIR function into `a` (full O32 32-bit/64-bit int, hardware COP1 `f32`, soft-float `f64`,
 /// memory/place ops, indirect calls, switch terminators, Allegrex extensions, and `__atomic_*` libcalls).
-priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: BirFunction, sym: str, syms: Vec<AsmSymbol>, const_syms: Vec<AsmSymbol>, os_tag: i32) fails { NativeGap } {
+priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: BirFunction, sym: str, syms: Vec<AsmSymbol>, const_syms: Vec<AsmSymbol>, os_tag: i32, allow_privileged: bool = false, allow_irq_mask_atomics: bool = false) fails { NativeGap } {
     // Allegrex idiom peephole: emit native `min`/`max`/`wsbw`/`bitrev` directly when compiling
     // matching leaf helpers under CPU profiles with Allegrex extensions.
     if a.features.has_allegrex_ext {
@@ -2670,32 +2670,53 @@ priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: Bi
                             mips_lw(mut a, MipsReg.A0, mips32_reg_lo(reg_offs, addr), MipsReg.Fp)
                         }
                     }
-                    let prefix = match rmw {
-                        AtomRmwOp.Xchg => "__atomic_exchange_"
-                        AtomRmwOp.Add => "__atomic_fetch_add_"
-                        AtomRmwOp.Sub => "__atomic_fetch_sub_"
-                        AtomRmwOp.And => "__atomic_fetch_and_"
-                        AtomRmwOp.Or => "__atomic_fetch_or_"
-                        AtomRmwOp.Xor => "__atomic_fetch_xor_"
-                    }
-                    let suffix = match width {
-                        AtomWidth.U8 => "1"
-                        AtomWidth.U16 => "2"
-                        AtomWidth.U32 => "4"
-                        AtomWidth.U64 => "8"
-                    }
-                    match width {
-                        AtomWidth.U8 | .U16 | .U32 => {
-                            mips_lw(mut a, MipsReg.A1, mips32_reg_lo(reg_offs, val), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, order), MipsReg.Fp)
-                            mips_jal_sym(mut a, "${prefix}${suffix}")
+                    if allow_irq_mask_atomics && a.features.has_allegrex_ext && a.features.max_atomic_width == 0u8 && (width is AtomWidth.U32) {
+                        // Fast inline IRQ-masked 32-bit RMW for kernel/bare-metal Allegrex:
+                        // `mfic $t8; mtic $zero; nop; nop; lw $v0, 0($a0); <op>; sw $t2, 0($a0); sync; mtic $t8`.
+                        mips_lw(mut a, MipsReg.T1, mips32_reg_lo(reg_offs, val), MipsReg.Fp)
+                        mips_mfic(mut a, MipsReg.T8)
+                        mips_mtic(mut a, MipsReg.Zero)
+                        mips_hazard_barrier(mut a)
+                        mips_lw(mut a, MipsReg.V0, 0i16, MipsReg.A0)
+                        match rmw {
+                            AtomRmwOp.Xchg => mips_move(mut a, MipsReg.T2, MipsReg.T1)
+                            AtomRmwOp.Add => mips_addu(mut a, MipsReg.T2, MipsReg.V0, MipsReg.T1)
+                            AtomRmwOp.Sub => mips_subu(mut a, MipsReg.T2, MipsReg.V0, MipsReg.T1)
+                            AtomRmwOp.And => mips_and(mut a, MipsReg.T2, MipsReg.V0, MipsReg.T1)
+                            AtomRmwOp.Or => mips_or(mut a, MipsReg.T2, MipsReg.V0, MipsReg.T1)
+                            AtomRmwOp.Xor => mips_xor(mut a, MipsReg.T2, MipsReg.V0, MipsReg.T1)
                         }
-                        AtomWidth.U64 => {
-                            mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, val), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.A3, mips32_reg_hi(reg_offs, val), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, order), MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T0, 16i16, MipsReg.Sp)
-                            mips_jal_sym(mut a, "${prefix}8")
+                        mips_sw(mut a, MipsReg.T2, 0i16, MipsReg.A0)
+                        mips_sync(mut a)
+                        mips_mtic(mut a, MipsReg.T8)
+                    } else {
+                        let prefix = match rmw {
+                            AtomRmwOp.Xchg => "__atomic_exchange_"
+                            AtomRmwOp.Add => "__atomic_fetch_add_"
+                            AtomRmwOp.Sub => "__atomic_fetch_sub_"
+                            AtomRmwOp.And => "__atomic_fetch_and_"
+                            AtomRmwOp.Or => "__atomic_fetch_or_"
+                            AtomRmwOp.Xor => "__atomic_fetch_xor_"
+                        }
+                        let suffix = match width {
+                            AtomWidth.U8 => "1"
+                            AtomWidth.U16 => "2"
+                            AtomWidth.U32 => "4"
+                            AtomWidth.U64 => "8"
+                        }
+                        match width {
+                            AtomWidth.U8 | .U16 | .U32 => {
+                                mips_lw(mut a, MipsReg.A1, mips32_reg_lo(reg_offs, val), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, order), MipsReg.Fp)
+                                mips_jal_sym(mut a, "${prefix}${suffix}")
+                            }
+                            AtomWidth.U64 => {
+                                mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, val), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.A3, mips32_reg_hi(reg_offs, val), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, order), MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T0, 16i16, MipsReg.Sp)
+                                mips_jal_sym(mut a, "${prefix}8")
+                            }
                         }
                     }
                     if dst.to_u64() < n_regs && m.types[f.reg_types[dst.to_u64()].to_u64()] is BirTypeNode.Bool {
@@ -2720,67 +2741,90 @@ priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: Bi
                             mips_lw(mut a, MipsReg.A0, mips32_reg_lo(reg_offs, addr), MipsReg.Fp)
                         }
                     }
-                    // Write `expected` into `cmpxchg_off($fp)` and pass its address in `$a1`.
-                    mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, expected), MipsReg.Fp)
-                    match width {
-                        AtomWidth.U8 => mips_sb(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                        AtomWidth.U16 => mips_sh(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                        AtomWidth.U32 => mips_sw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                        AtomWidth.U64 => {
-                            mips_lw(mut a, MipsReg.T1, mips32_reg_hi(reg_offs, expected), MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T1, cmpxchg_off + 4i16, MipsReg.Fp)
-                        }
-                    }
-                    mips_addiu(mut a, MipsReg.A1, MipsReg.Fp, cmpxchg_off)
-                    match width {
-                        AtomWidth.U8 | .U16 | .U32 => {
-                            mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, desired), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.A3, mips32_reg_lo(reg_offs, ok), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, fail_order), MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T0, 16i16, MipsReg.Sp)
-                            let sym_name = match width {
-                                AtomWidth.U8 => "__atomic_compare_exchange_1"
-                                AtomWidth.U16 => "__atomic_compare_exchange_2"
-                                _ => "__atomic_compare_exchange_4"
-                            }
-                            mips_jal_sym(mut a, sym_name)
-                        }
-                        AtomWidth.U64 => {
-                            mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, desired), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.A3, mips32_reg_hi(reg_offs, desired), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, ok), MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.T1, mips32_reg_lo(reg_offs, fail_order), MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T0, 16i16, MipsReg.Sp)
-                            mips_sw(mut a, MipsReg.T1, 20i16, MipsReg.Sp)
-                            mips_jal_sym(mut a, "__atomic_compare_exchange_8")
-                        }
-                    }
-                    // Store `(old_val, ok_bool)` into `reg_offs[dst]`.
                     let dst_lo = mips32_reg_lo(reg_offs, dst)
                     let dst_hi = mips32_reg_hi(reg_offs, dst)
-                    match width {
-                        AtomWidth.U8 => {
-                            mips_lbu(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                            mips_sb(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
+                    if allow_irq_mask_atomics && a.features.has_allegrex_ext && a.features.max_atomic_width == 0u8 && (width is AtomWidth.U32) {
+                        // Fast inline IRQ-masked 32-bit CAS for kernel/bare-metal Allegrex.
+                        let lbl_fail = mips_label(mut a)
+                        let lbl_done = mips_label(mut a)
+                        mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, expected), MipsReg.Fp)
+                        mips_lw(mut a, MipsReg.T1, mips32_reg_lo(reg_offs, desired), MipsReg.Fp)
+                        mips_mfic(mut a, MipsReg.T8)
+                        mips_mtic(mut a, MipsReg.Zero)
+                        mips_hazard_barrier(mut a)
+                        mips_lw(mut a, MipsReg.T3, 0i16, MipsReg.A0)
+                        mips_bne(mut a, MipsReg.T3, MipsReg.T0, lbl_fail)
+                        mips_sw(mut a, MipsReg.T1, 0i16, MipsReg.A0)
+                        mips_sync(mut a)
+                        mips_addiu(mut a, MipsReg.V0, MipsReg.Zero, 1i16)
+                        mips_b(mut a, lbl_done)
+                        mips_bind(mut a, lbl_fail)
+                        mips_move(mut a, MipsReg.V0, MipsReg.Zero)
+                        mips_bind(mut a, lbl_done)
+                        mips_mtic(mut a, MipsReg.T8)
+                        mips_sw(mut a, MipsReg.T3, dst_lo, MipsReg.Fp)
+                        mips_sb(mut a, MipsReg.V0, dst_lo + second_off.to_i16(), MipsReg.Fp)
+                    } else {
+                        // Write `expected` into `cmpxchg_off($fp)` and pass its address in `$a1`.
+                        mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, expected), MipsReg.Fp)
+                        match width {
+                            AtomWidth.U8 => mips_sb(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                            AtomWidth.U16 => mips_sh(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                            AtomWidth.U32 => mips_sw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                            AtomWidth.U64 => {
+                                mips_lw(mut a, MipsReg.T1, mips32_reg_hi(reg_offs, expected), MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T1, cmpxchg_off + 4i16, MipsReg.Fp)
+                            }
                         }
-                        AtomWidth.U16 => {
-                            mips_lhu(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                            mips_sh(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
+                        mips_addiu(mut a, MipsReg.A1, MipsReg.Fp, cmpxchg_off)
+                        match width {
+                            AtomWidth.U8 | .U16 | .U32 => {
+                                mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, desired), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.A3, mips32_reg_lo(reg_offs, ok), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, fail_order), MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T0, 16i16, MipsReg.Sp)
+                                let sym_name = match width {
+                                    AtomWidth.U8 => "__atomic_compare_exchange_1"
+                                    AtomWidth.U16 => "__atomic_compare_exchange_2"
+                                    _ => "__atomic_compare_exchange_4"
+                                }
+                                mips_jal_sym(mut a, sym_name)
+                            }
+                            AtomWidth.U64 => {
+                                mips_lw(mut a, MipsReg.A2, mips32_reg_lo(reg_offs, desired), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.A3, mips32_reg_hi(reg_offs, desired), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, ok), MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.T1, mips32_reg_lo(reg_offs, fail_order), MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T0, 16i16, MipsReg.Sp)
+                                mips_sw(mut a, MipsReg.T1, 20i16, MipsReg.Sp)
+                                mips_jal_sym(mut a, "__atomic_compare_exchange_8")
+                            }
                         }
-                        AtomWidth.U32 => {
-                            mips_lw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
+                        // Store `(old_val, ok_bool)` into `reg_offs[dst]`.
+                        match width {
+                            AtomWidth.U8 => {
+                                mips_lbu(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                                mips_sb(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
+                            }
+                            AtomWidth.U16 => {
+                                mips_lhu(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                                mips_sh(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
+                            }
+                            AtomWidth.U32 => {
+                                mips_lw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
+                            }
+                            AtomWidth.U64 => {
+                                mips_lw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
+                                mips_lw(mut a, MipsReg.T1, cmpxchg_off + 4i16, MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
+                                mips_sw(mut a, MipsReg.T1, dst_hi, MipsReg.Fp)
+                            }
                         }
-                        AtomWidth.U64 => {
-                            mips_lw(mut a, MipsReg.T0, cmpxchg_off, MipsReg.Fp)
-                            mips_lw(mut a, MipsReg.T1, cmpxchg_off + 4i16, MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T0, dst_lo, MipsReg.Fp)
-                            mips_sw(mut a, MipsReg.T1, dst_hi, MipsReg.Fp)
-                        }
+                        mips_sltu(mut a, MipsReg.T2, MipsReg.Zero, MipsReg.V0)
+                        mips_sb(mut a, MipsReg.T2, dst_lo + second_off.to_i16(), MipsReg.Fp)
                     }
-                    mips_sltu(mut a, MipsReg.T2, MipsReg.Zero, MipsReg.V0)
-                    mips_sb(mut a, MipsReg.T2, dst_lo + second_off.to_i16(), MipsReg.Fp)
                 }
                 BirOp.VolatileLoad { dst, addr, width } => {
                     mips_lw(mut a, MipsReg.T7, mips32_reg_lo(reg_offs, addr), MipsReg.Fp)
@@ -2816,6 +2860,57 @@ priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: Bi
                             mips_lw(mut a, MipsReg.T1, mips32_reg_hi(reg_offs, val), MipsReg.Fp)
                             mips_sw(mut a, MipsReg.T0, 0i16, MipsReg.T7)
                             mips_sw(mut a, MipsReg.T1, 4i16, MipsReg.T7)
+                        }
+                    }
+                }
+                BirOp.MipsArch { dst, kind, args, imm0, imm1 } => {
+                    let is_priv = kind is MipsArchOp.Mfc0 | .Mtc0 | .Eret | .Mfic | .Mtic
+                    if is_priv && !allow_privileged {
+                        fail NativeGap.Target(.UnsupportedTarget)
+                    }
+                    if (kind is MipsArchOp.Mfic | .Mtic) && !a.features.has_allegrex_ext {
+                        fail NativeGap.Target(.UnsupportedTarget)
+                    }
+                    match kind {
+                        MipsArchOp.CacheOp => {
+                            mips_lw(mut a, MipsReg.T7, mips32_reg_lo(reg_offs, args[0]), MipsReg.Fp)
+                            mips_cache(mut a, MipsReg.T7, imm0, 0i16)
+                        }
+                        MipsArchOp.HazardBarrier => {
+                            mips_hazard_barrier(mut a)
+                        }
+                        MipsArchOp.Mfc0 => {
+                            mips_mfc0(mut a, MipsReg.T0, imm0, imm1)
+                            if dst is Option.Some(d) {
+                                mips_sw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, d), MipsReg.Fp)
+                            }
+                        }
+                        MipsArchOp.Mtc0 => {
+                            mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, args[0]), MipsReg.Fp)
+                            mips_mtc0(mut a, MipsReg.T0, imm0, imm1)
+                        }
+                        MipsArchOp.Eret => {
+                            mips_eret(mut a)
+                        }
+                        MipsArchOp.Mfic => {
+                            mips_mfic(mut a, MipsReg.T0)
+                            if dst is Option.Some(d) {
+                                mips_sw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, d), MipsReg.Fp)
+                            }
+                        }
+                        MipsArchOp.Mtic => {
+                            mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, args[0]), MipsReg.Fp)
+                            mips_mtic(mut a, MipsReg.T0)
+                        }
+                        MipsArchOp.Cfc1 => {
+                            mips_cfc1(mut a, MipsReg.T0, imm0)
+                            if dst is Option.Some(d) {
+                                mips_sw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, d), MipsReg.Fp)
+                            }
+                        }
+                        MipsArchOp.Ctc1 => {
+                            mips_lw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, args[0]), MipsReg.Fp)
+                            mips_ctc1(mut a, MipsReg.T0, imm0)
                         }
                     }
                 }
@@ -3700,9 +3795,9 @@ priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: Bi
 }
 
 /// Lower one BIR function into an existing `Mips32Asm` (used by multi-unit emission).
-pub fn lower_mips32_add_fn(mut a: Mips32Asm, m: BirModule, f: BirFunction, sym: str, syms: Vec<AsmSymbol>, const_syms: Vec<AsmSymbol>, os_tag: i32 = 3i32) fails { NativeGap } {
+pub fn lower_mips32_add_fn(mut a: Mips32Asm, m: BirModule, f: BirFunction, sym: str, syms: Vec<AsmSymbol>, const_syms: Vec<AsmSymbol>, os_tag: i32 = 3i32, allow_privileged: bool = false, allow_irq_mask_atomics: bool = false) fails { NativeGap } {
     let memo = abi_memo_at(m, .B32)
-    lower_mips32_fn(mut a, m, mut memo, f, sym, syms, const_syms, os_tag)?
+    lower_mips32_fn(mut a, m, mut memo, f, sym, syms, const_syms, os_tag, allow_privileged, allow_irq_mask_atomics)?
 }
 
 /// Emit a `.rodata` constant symbol into an existing `Mips32Asm`.
@@ -3724,14 +3819,14 @@ pub fn mips32_finish_object(mut a: Mips32Asm) -> Vec<u8> fails { NativeGap } {
 }
 
 /// Lower `defs` in `m` into a target-neutral MIPS32 [[ObjImage]] for `features`.
-pub fn lower_mips32_image_for(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, features: MipsFeatures, os_tag: i32 = 3i32) -> ObjImage fails { NativeGap } {
+pub fn lower_mips32_image_for(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, features: MipsFeatures, os_tag: i32 = 3i32, allow_privileged: bool = false, allow_irq_mask_atomics: bool = false) -> ObjImage fails { NativeGap } {
     let a = mips32_new_for(features)
     let memo = abi_memo_at(m, .B32)
     for d in defs {
         let row = fn_row(memo.functions, d) ?? fail NativeGap.Call(.LoweredDefNotInModule)
         let f = m.functions[row].function
         let sym = mips32_sym_name(m, syms, d)
-        lower_mips32_fn(mut a, m, mut memo, f, sym, syms, [], os_tag)?
+        lower_mips32_fn(mut a, m, mut memo, f, sym, syms, [], os_tag, allow_privileged, allow_irq_mask_atomics)?
     }
     match (try mips32_finish(mut a)) {
         .Ok(img) => img

@@ -199,6 +199,193 @@ priv fn mips32_intern_nominal(
     def_id
 }
 
+priv fn mips32_is_plain_leaf_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let i = ty.to_u64()
+    i < types.len() && types[i] is (compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar)
+}
+
+priv fn mips32_is_inlineable_leaf_op(op: compiler.BirOp) -> bool {
+    match op {
+        compiler.BirOp.Const { .. }
+        | compiler.BirOp.Copy { .. }
+        | compiler.BirOp.Unary { .. }
+        | compiler.BirOp.Binary { .. }
+        | compiler.BirOp.Cast { .. }
+        | compiler.BirOp.AtomicFence { .. }
+        | compiler.BirOp.VolatileLoad { .. }
+        | compiler.BirOp.VolatileStore { .. }
+        | compiler.BirOp.MipsArch { .. }
+        | compiler.BirOp.BlackBox { .. }
+        | compiler.BirOp.TakeSlot { .. } => true
+        compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.StorePlace { place, .. } => place.projections.len() == 0u64
+        compiler.BirOp.MakeEnum { fields, .. } => fields.len() == 0u64
+        _ => false
+    }
+}
+
+priv fn mips32_can_inline_leaf(cdec: blood.link.DecodedClosed) -> bool {
+    let cf = cdec.function
+    if !(cf.inline_hint || cf.always_inline) || cf.inline_never { return false }
+    if cf.blocks.len() != 1u64 || !(cf.fails is Option.None) { return false }
+    if !(cf.blocks[0u64].term is compiler.BirTerminator.Return { .. }) { return false }
+    if !mips32_is_plain_leaf_ty(cdec.types, cf.return_type) { return false }
+    for p in cf.params {
+        if !(p.convention is compiler.ParamConvention.Read | compiler.ParamConvention.Move) { return false }
+        if !mips32_is_plain_leaf_ty(cdec.types, p.ty) { return false }
+    }
+    for inst in cf.blocks[0u64].insts {
+        if !mips32_is_inlineable_leaf_op(inst.op) { return false }
+    }
+    true
+}
+
+/// Splice eligible single-block `@inline` / `@inline(always)` leaf wrappers directly into `f`
+/// so hot MMIO/barrier/scalar helpers emit zero `jal` overhead under `--backend=native`.
+priv fn mips32_inline_single_block_leaves(
+    ui: u64,
+    dec: blood.link.DecodedClosed,
+    decoded: Vec<blood.link.DecodedClosed>,
+    unit_idx_by_id: Map<blood.link.UnitId, u64>,
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    mut def_by_lid: Map<blood.link.LayoutId, u32>,
+    mut next_def: u32,
+    mut m: compiler.BirModule,
+    mut f: compiler.BirFunction,
+) {
+    for bi in 0u64..f.blocks.len() {
+        let has_cand = false
+        for inst in f.blocks[bi].insts {
+            if inst.op is compiler.BirOp.Call { callee, .. } {
+                let ci = callee.to_u64()
+                if ci < dec.refs.len() && dec.refs[ci] is Option.Some(blood.link.DefRef.Unit { id }) {
+                    if unit_idx_by_id.lookup(id) is Option.Some(cui) && cui != ui && mips32_can_inline_leaf(decoded[cui]) {
+                        has_cand = true
+                        break
+                    }
+                }
+            }
+        }
+        if !has_cand { continue }
+        let new_insts: Vec<compiler.BirInst> = Vec.with_capacity<compiler.BirInst>(f.blocks[bi].insts.len() * 2u64)
+        for inst in f.blocks[bi].insts {
+            let inlined = false
+            if inst.op is compiler.BirOp.Call { dst, callee, args } {
+                let ci = callee.to_u64()
+                if ci < dec.refs.len() && dec.refs[ci] is Option.Some(blood.link.DefRef.Unit { id }) {
+                    if unit_idx_by_id.lookup(id) is Option.Some(cui) && cui != ui {
+                        let cdec = decoded[cui]
+                        if mips32_can_inline_leaf(cdec) && cdec.function.params.len() == args.len() {
+                            let cf = cdec.function
+                            let src_defs: Vec<blood.link.LayoutId> = [
+                                match r {
+                                    Option.Some(blood.link.DefRef.Layout { id: lid }) => lid
+                                    _ => blood.link.layout_id_content(blood.zero_hash())
+                                }
+                                for r in cdec.refs
+                            ]
+                            let def_map: Vec<u32> = Vec.with_capacity<u32>(cdec.refs.len())
+                            for r in cdec.refs {
+                                match r {
+                                    Option.Some(blood.link.DefRef.Layout { id: lid }) => {
+                                        def_map.push(mips32_intern_nominal(lid, nominals, mut def_by_lid, mut next_def, mut m))
+                                    }
+                                    _ => def_map.push(0u32)
+                                }
+                            }
+                            let ty_map: Vec<u32> = Vec.with_capacity<u32>(cdec.types.len())
+                            for ti in 0u64..cdec.types.len() {
+                                ty_map.push(mips32_intern_nom_ty(cdec.types, src_defs, nominals, ti.to_u32(), mut def_by_lid, mut next_def, mut m))
+                            }
+                            let slot_map: Vec<u32> = Vec.with_capacity<u32>(cf.slots.len())
+                            for sl in cf.slots {
+                                let ns = f.slots.len().to_u32()
+                                f.slots.push(compiler.BirSlot {
+                                    id: ns,
+                                    name: sl.name.clone(),
+                                    ty: ty_map[sl.ty.to_u64()],
+                                    kind: sl.kind,
+                                    pres_local: Option.None,
+                                    ownership: sl.ownership,
+                                    guarded: sl.guarded,
+                                })
+                                slot_map.push(ns)
+                            }
+                            let reg_map: Vec<u32> = Vec.with_capacity<u32>(cf.reg_types.len())
+                            for rt in cf.reg_types {
+                                let nr = f.reg_types.len().to_u32()
+                                f.reg_types.push(ty_map[rt.to_u64()])
+                                reg_map.push(nr)
+                            }
+                            for pi in 0u64..cf.params.len() {
+                                let pslot = slot_map[cf.params[pi].slot.to_u64()]
+                                let pplace = compiler.BirPlace { root: pslot, projections: [] }
+                                match args[pi] {
+                                    compiler.BirCallArg.ByValue { reg, .. } => {
+                                        new_insts.push(compiler.BirInst {
+                                            ownership: Option.None,
+                                            origin: inst.origin,
+                                            op: compiler.BirOp.StorePlace { place: pplace, src: reg },
+                                            body_start: inst.body_start,
+                                            body_len: inst.body_len,
+                                        })
+                                    }
+                                    compiler.BirCallArg.ByPlace { place, .. } => {
+                                        let tmp = f.reg_types.len().to_u32()
+                                        f.reg_types.push(ty_map[cf.params[pi].ty.to_u64()])
+                                        new_insts.push(compiler.BirInst {
+                                            ownership: Option.None,
+                                            origin: inst.origin,
+                                            op: compiler.BirOp.LoadPlace { dst: tmp, place: place.clone() },
+                                            body_start: inst.body_start,
+                                            body_len: inst.body_len,
+                                        })
+                                        new_insts.push(compiler.BirInst {
+                                            ownership: Option.None,
+                                            origin: inst.origin,
+                                            op: compiler.BirOp.StorePlace { place: pplace, src: tmp },
+                                            body_start: inst.body_start,
+                                            body_len: inst.body_len,
+                                        })
+                                    }
+                                }
+                            }
+                            let id_maps = compiler.BirIdMap {
+                                regs: reg_map,
+                                slots: slot_map,
+                                types: ty_map,
+                                defs: def_map,
+                            }
+                            for cinst in cf.blocks[0u64].insts {
+                                new_insts.push(compiler.BirInst {
+                                    ownership: Option.None,
+                                    origin: inst.origin,
+                                    op: compiler.map_ids(cinst.op, id_maps),
+                                    body_start: inst.body_start,
+                                    body_len: inst.body_len,
+                                })
+                            }
+                            if cf.blocks[0u64].term is compiler.BirTerminator.Return { value, .. } {
+                                new_insts.push(compiler.BirInst {
+                                    ownership: Option.None,
+                                    origin: inst.origin,
+                                    op: compiler.BirOp.Copy { dst, src: id_maps.regs[value.to_u64()] },
+                                    body_start: inst.body_start,
+                                    body_len: inst.body_len,
+                                })
+                            }
+                            inlined = true
+                        }
+                    }
+                }
+            }
+            if !inlined {
+                new_insts.push(inst.clone())
+            }
+        }
+        f.blocks[bi].insts = new_insts
+    }
+}
+
 /// Emit a complete ELF32 MIPS `.o` directly from `prog` for `target` without Clang/LLVM.
 pub fn emit_mips32_native_object(prog: blood.query.ClosedBundle, target: compiler.LlvmTarget) -> Vec<u8> fails { EmitFault } {
     let prof = compiler.target_profile(target)
@@ -460,13 +647,15 @@ pub fn emit_mips32_native_object(prog: blood.query.ClosedBundle, target: compile
             }
             if fen.def >= next_def { next_def = fen.def + 1u32 }
         }
+        let fn_to_lower = dec.function.clone()
+        mips32_inline_single_block_leaves(ui, dec, decoded, unit_idx_by_id, all_nominals, mut def_by_lid, mut next_def, mut m, mut fn_to_lower)
         for _ in 0u64..next_def.to_u64() {
             m.refs.push(compiler.BirRef.Layout { id: compiler.LayoutHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 } })
         }
         // Target-gated SIMD/crypto fast-paths are unreachable on MIPS32 (`CpuHas` == 0);
         // emit a minimal trap stub instead of laying out dead SIMD vector registers.
         let is_dead_simd = false
-        for blk in dec.function.blocks {
+        for blk in fn_to_lower.blocks {
             for inst in blk.insts {
                 match inst.op {
                     compiler.BirOp.LaneSplat { .. } | compiler.BirOp.LaneBinary { .. }
@@ -488,8 +677,10 @@ pub fn emit_mips32_native_object(prog: blood.query.ClosedBundle, target: compile
             compiler.mips_jr(mut a, compiler.MipsReg.Ra)
             continue
         }
+        let priv_ok = prof.allows_privileged_mips()
+        let irq_atomics = priv_ok && prof.mips_features().has_allegrex_ext && prof.mips_features().max_atomic_width == 0u8
         try {
-            compiler.lower_mips32_add_fn(mut a, m, dec.function, sym.clone(), fn_syms, c_syms, os_tag)?
+            compiler.lower_mips32_add_fn(mut a, m, fn_to_lower, sym.clone(), fn_syms, c_syms, os_tag, priv_ok, irq_atomics)?
         } catch {
             gap => {
                 let gkind: str = match gap {
