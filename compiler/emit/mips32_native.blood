@@ -781,42 +781,17 @@ pub fn emit_mips32_native_object(prog: blood.query.ClosedBundle, target: compile
             m.refs.push(ref_entry)
         }
         if inlined_any {
-            try {
-                let vm = blood.prove.VerifiedModule.new_prepack(m)?
-                vm.check_unit(fn_to_lower)?
-            } catch {
-                blood.prove.BirFault { block, inst, .. } => {
-                    fail EmitFault.BodyGap { item: sym.clone(), reason: "mips32 post-inline verify_bir failed at bb=$block inst=$inst" }
-                }
-            }
+            mips32_verify_post_inline(m, fn_to_lower, sym.clone())?
         }
         // Target-gated SIMD/crypto fast-paths are unreachable on MIPS32 (`CpuHas` == 0);
         // emit a minimal trap stub instead of laying out dead SIMD vector registers.
-        let is_dead_simd = false
-        for blk in fn_to_lower.blocks {
-            for inst in blk.insts {
-                match inst.op {
-                    compiler.BirOp.LaneSplat { .. } | compiler.BirOp.LaneBinary { .. }
-                    | compiler.BirOp.LaneGet { .. } | compiler.BirOp.LaneOp { .. }
-                    | compiler.BirOp.CryptoSha256Blocks { .. } | compiler.BirOp.Crc32Ieee { .. }
-                    | compiler.BirOp.CryptoAesCtrXor { .. } | compiler.BirOp.CryptoGhashBlocks { .. }
-                    | compiler.BirOp.CryptoSha512Blocks { .. } | compiler.BirOp.CryptoSha1Blocks { .. } => {
-                        is_dead_simd = true
-                        break
-                    }
-                    _ => ()
-                }
-            }
-            if is_dead_simd { break }
-        }
-        if is_dead_simd {
+        if mips32_dev_is_dead_simd(fn_to_lower) {
             compiler.mips_define_sym(mut a, sym.clone(), compiler.ObjSymKind.Global)
             compiler.mips_break(mut a)
             compiler.mips_jr(mut a, compiler.MipsReg.Ra)
             continue
         }
-        let priv_ok = prof.allows_privileged_mips()
-        let irq_atomics = priv_ok && prof.mips_features().has_allegrex_ext && prof.mips_features().max_atomic_width == 0u8
+        let (priv_ok, irq_atomics) = mips32_privileged_flags(prof)
         try {
             compiler.lower_mips32_add_fn(mut a, m, fn_to_lower, sym.clone(), fn_syms, c_syms, os_tag, priv_ok, irq_atomics)?
         } catch {
@@ -874,7 +849,7 @@ pub fn emit_mips32_native_object(prog: blood.query.ClosedBundle, target: compile
             compiler.mips_jr(mut a, compiler.MipsReg.Ra)
         }
     }
-    if prof.is_psp() && !has_test_harness_export {
+    if mips32_should_emit_prx(prof, has_test_harness_export) {
         let psp_imports: Vec<compiler.PspImportStub> = []
         for ui in 0u64..decoded.len() {
             if !active[ui] { continue }

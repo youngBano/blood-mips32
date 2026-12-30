@@ -1,0 +1,118 @@
+/// Explicit BIR surface classification for the non-LLVM native MIPS32 / Allegrex backend.
+/// Mirrors `compiler/emit/dev/routes.blood` with zero silent wildcards: every `BirOp`,
+/// `BirTerminator`, and `BirTypeNode` variant has an explicit disposition.
+namespace blood.emit;
+
+@derive(Copy, Eq, std.Show)
+pub enum Mips32DevRoute {
+    /// Lowered directly by `compiler/asm/lower_mips32.blood`.
+    Supported,
+    /// Host-only / SIMD / crypto op that does not exist on MIPS32 (dead-branch or LLVM-only).
+    UnsupportedHostOnly,
+    /// Not yet lowered in native MIPS32 (tracked for Sprint B); falls back / fails explicitly.
+    PendingSprintB,
+}
+
+/// Exhaustive 129-variant classification of `compiler.BirOp` for native MIPS32/Allegrex.
+pub fn mips32_dev_route(op: compiler.BirOp) -> Mips32DevRoute {
+    match op {
+        // Core scalar, arithmetic, cast, math, black_box, control, and target queries
+        .Const | .LoadConstDef | .Copy | .Unary | .Binary | .Cast | .MathUnary | .BlackBox
+        | .ContractBegin | .ContractEnd | .TargetLinux | .TargetOs | .CpuHas | .TypeSize => .Supported
+
+        // Aggregates, structs, tuples, arrays, enums, places, slots, bounds
+        .MakeStruct | .MakeTuple | .MakeArrayRepeat | .ExtractField | .MakeEnum
+        | .ExtractEnumTag | .ExtractEnumField | .LoadPlace | .StorePlace | .DropSlot
+        | .TakeSlot | .CheckBounds | .SwapPlaces | .LendPlace => .Supported
+
+        // Strings, slices, unaligned endian loads/stores, buffer views
+        .StrConst | .StrLen | .StrByte | .SliceLen | .SliceSub | .LoadLe | .StoreLe
+        | .BufLen | .BufStrView | .BufIntoStr => .Supported
+
+        // Direct, indirect, and C FFI calls
+        .Call | .CallFn | .CCall => .Supported
+
+        // Runtime memory, allocation, trap, and state primitives
+        .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
+        | .RtAlloc | .RtFree | .RtFreeGuarded | .RtTrap | .RtStrParts | .RtStrFromParts
+        | .RtSliceFromParts | .RtSlicePtr | .RtStateGet | .RtStateSet => .Supported
+
+        // Atomics, volatile MMIO, and MIPS32/Allegrex arch intrinsics
+        .AtomicLoad | .AtomicStore | .AtomicRmw | .AtomicCmpXchg | .AtomicFence | .AtomicAddr
+        | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64
+        | .VolatileLoad | .VolatileStore | .VolatileZero | .MipsArch => .Supported
+
+        // Host-only SIMD, hardware crypto, host I/O, and desktop-only runtime introspection
+        .LaneBinary | .LaneSplat | .LaneGet | .LaneOp
+        | .CryptoSha256Blocks | .CryptoAesCtrXor | .CryptoGhashBlocks
+        | .CryptoSha512Blocks | .CryptoSha1Blocks | .Crc32Ieee
+        | .HostIo | .QuoteDef | .TestCheck | .SiteHere
+        | .MonotonicNs | .WallNs | .PerfCounter | .CurrentTid => .UnsupportedHostOnly
+
+        // Tracked for Sprint B (dynamic buffers, closures/recursive cells, arena/unwind/concurrency)
+        .MakeFn | .MakeStackFn | .ConstructRec | .TakeRec | .ReadRecTag
+        | .UnwindBegin | .UnwindEnd | .InterruptTake | .TraceFail
+        | .StrSlice | .StrEq | .StrConcat | .StrPush | .StrFromChar | .StrFromUtf8Unchecked
+        | .BufNew | .BufFilled | .BufGet | .BufSet | .BufPush | .BufPushWithinCap
+        | .BufPop | .BufTruncate | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufSlice
+        | .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice
+        | .RtBindBorrow | .RtBufFromParts | .RtJobParts | .RtCellAddr
+        | .CellLoad | .CellStore | .Park | .Fork | .CarryArith => .PendingSprintB
+    }
+}
+
+/// Exhaustive classification of `compiler.BirTerminator` for native MIPS32.
+pub fn mips32_dev_terminator(term: compiler.BirTerminator) -> Mips32DevRoute {
+    match term {
+        .Jump | .Branch | .Switch | .Return | .Trap => .Supported
+        .Interrupt => .PendingSprintB
+    }
+}
+
+/// Exhaustive classification of `compiler.BirTypeNode` for native MIPS32.
+pub fn mips32_dev_type_route(ty: compiler.BirTypeNode) -> Mips32DevRoute {
+    match ty {
+        .Unit | .Bool | .Scalar | .Struct | .Enum | .Tuple | .Array | .Slice | .Str
+        | .Buf | .Fn | .View | .Mut => .Supported
+        .Simd => .UnsupportedHostOnly
+        .Closure | .RuntimeCell => .PendingSprintB
+    }
+}
+
+/// Whether a function contains target-gated SIMD/crypto fast-paths unreachable on MIPS32 (`CpuHas == 0`).
+pub fn mips32_dev_is_dead_simd(f: compiler.BirFunction) -> bool {
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match inst.op {
+                compiler.BirOp.LaneSplat { .. } | compiler.BirOp.LaneBinary { .. }
+                | compiler.BirOp.LaneGet { .. } | compiler.BirOp.LaneOp { .. }
+                | compiler.BirOp.CryptoSha256Blocks { .. } | compiler.BirOp.Crc32Ieee { .. }
+                | compiler.BirOp.CryptoAesCtrXor { .. } | compiler.BirOp.CryptoGhashBlocks { .. }
+                | compiler.BirOp.CryptoSha512Blocks { .. } | compiler.BirOp.CryptoSha1Blocks { .. } => {
+                    return true
+                }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+/// Returns the first routing gap in `f`, or `.None` if every op and terminator is `Supported`.
+pub fn mips32_dev_route_gap(f: compiler.BirFunction) -> Option<str> {
+    for blk in f.blocks {
+        for inst in blk.insts {
+            match mips32_dev_route(inst.op) {
+                .Supported => ()
+                .UnsupportedHostOnly => return .Some("unsupported host-only op on mips32: ${compiler.bir_op_name(inst.op)}")
+                .PendingSprintB => return .Some("pending Sprint B op on mips32: ${compiler.bir_op_name(inst.op)}")
+            }
+        }
+        match mips32_dev_terminator(blk.term) {
+            .Supported => ()
+            .UnsupportedHostOnly => return .Some("unsupported host-only terminator on mips32")
+            .PendingSprintB => return .Some("pending Sprint B terminator on mips32")
+        }
+    }
+    .None
+}

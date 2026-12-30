@@ -1,0 +1,55 @@
+/// Isolated single-unit and multi-unit MIPS32 / Allegrex native emission orchestration.
+/// Ties `routes.blood`, `projection.blood`, `compiler/asm/lower_mips32.blood`,
+/// `compiler/asm/obj_elf32_mips.blood`, and `compiler/emit/os/psp_prx.blood` together cleanly.
+namespace blood.emit;
+
+/// Emits a complete ELF32 `EM_MIPS` object for a single verified `BirModule` + `BirFunction`
+/// under `prof`, applying mandatory `verify_bir`, optional extra `@section`/`@align` constants,
+/// and target-gated PRX metadata (strictly omitted on `Os.None`).
+pub fn mips32_dev_emit_single_fn(
+    prof: compiler.TargetProfile,
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    sym: str,
+    verify_bir: bool,
+    extra_sections: Vec<compiler.Elf32ExtraSection>,
+    extra_syms: Vec<compiler.Elf32ExtraSym>,
+    extra_relocs: Vec<compiler.Elf32ExtraReloc>,
+    has_test_harness: bool,
+    psp_imports: Vec<compiler.PspImportStub>,
+) -> Vec<u8> fails { EmitFault } {
+    if verify_bir {
+        mips32_verify_post_inline(m, f, sym.clone())?
+    }
+    let a = compiler.mips32_new_for(prof.mips_features())
+    let fn_syms: Vec<compiler.AsmSymbol> = []
+    let c_syms: Vec<compiler.AsmSymbol> = []
+    let (priv_ok, irq_atomics) = mips32_privileged_flags(prof)
+    let os_tag: i32 = prof.os_tag().to_i32()
+    try {
+        compiler.lower_mips32_add_fn(mut a, m, f, sym.clone(), fn_syms, c_syms, os_tag, priv_ok, irq_atomics)?
+    } catch {
+        _ => fail EmitFault.BodyGap { item: sym.clone(), reason: "lower_mips32_add_fn failed" }
+    }
+
+    let secs = extra_sections.clone()
+    let syms = extra_syms.clone()
+    let rels = extra_relocs.clone()
+    if mips32_should_emit_prx(prof, has_test_harness) {
+        let prx = try {
+            compiler.psp_build_native_prx_sections("BLOOD_APP", prof.psp_mod_attribute(), psp_imports.clone())?
+        } catch {
+            compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "psp_prx", reason }
+        }
+        secs.append_move(prx.sections)
+        syms.append_move(prx.symbols)
+        rels.append_move(prx.relocs)
+    }
+
+    try {
+        let img = compiler.mips32_finish(mut a)?
+        compiler.elf32_mips_object_ex(img, prof.mips_features().elf_flags, secs, syms, rels)?
+    } catch {
+        _ => fail EmitFault.BodyGap { item: sym.clone(), reason: "elf32_mips_object_ex failed" }
+    }
+}

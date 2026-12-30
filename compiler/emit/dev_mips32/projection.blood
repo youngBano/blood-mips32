@@ -1,0 +1,67 @@
+/// MIPS32 / Allegrex BIR projection, post-inline verification, and ELF32 section staging.
+/// Mirrors `compiler/emit/dev/projection.blood` while keeping `compiler/asm/` 100% OS-agnostic.
+namespace blood.emit;
+
+/// Mandatory post-inline BIR verification before handing a function to `lower_mips32_add_fn`.
+pub fn mips32_verify_post_inline(
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    sym: str,
+) fails { EmitFault } {
+    try {
+        let vm = blood.prove.VerifiedModule.new_prepack(m)?
+        vm.check_unit(f)?
+    } catch {
+        blood.prove.BirFault { block, inst, .. } => {
+            fail EmitFault.BodyGap {
+                item: sym.clone(),
+                reason: "mips32 post-inline verify_bir failed at bb=$block inst=$inst",
+            }
+        }
+    }
+}
+
+/// Whether the target emits Sony PSP PRX metadata sections (`.rodata.sceModuleInfo`, `.lib.ent`,
+/// `.lib.stub`, `.rodata.sceNid`, `.sceStub.text`). Strictly `false` on bare-metal `Os.None`
+/// (`mipsel-none`, `allegrex-none`) and when building C-harness `blood_test_main` objects.
+pub fn mips32_should_emit_prx(prof: compiler.TargetProfile, has_test_harness: bool) -> bool {
+    prof.is_psp() && !has_test_harness
+}
+
+/// Computes `(allow_privileged_mips, allow_irq_mask_atomics)` purely from `TargetProfile` axes.
+pub fn mips32_privileged_flags(prof: compiler.TargetProfile) -> (bool, bool) {
+    let priv_ok = prof.allows_privileged_mips()
+    let feat = prof.mips_features()
+    let irq_atomics = priv_ok && feat.has_allegrex_ext && feat.max_atomic_width == 0u8
+    (priv_ok, irq_atomics)
+}
+
+/// Stages a `@section(".name")` / `@align(N)` / `@used` constant into an `Elf32ExtraSection` and
+/// its matching `Elf32ExtraSym` with power-of-two alignment clamped to `>= 1`.
+pub fn mips32_stage_const_section(
+    sym_name: str,
+    section_name: str,
+    align: u32,
+    data: Vec<u8>,
+    is_global: bool,
+) -> (compiler.Elf32ExtraSection, compiler.Elf32ExtraSym) {
+    let eff_sec: str = if section_name == "" { ".rodata" } else { section_name.clone() }
+    let eff_align = if align == 0u32 { 4u32 } else { align }
+    let sec = compiler.Elf32ExtraSection {
+        name: eff_sec.clone(),
+        sh_type: compiler.ELF32_SHT_PROGBITS,
+        sh_flags: compiler.ELF32_SHF_ALLOC,
+        sh_addralign: eff_align,
+        data: data.clone(),
+        nobits_size: 0u32,
+    }
+    let sym = compiler.Elf32ExtraSym {
+        name: sym_name.clone(),
+        section_name: eff_sec,
+        at: 0u32,
+        size: data.len().to_u32(),
+        is_global,
+        is_func: false,
+    }
+    (sec, sym)
+}
