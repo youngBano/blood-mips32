@@ -2460,7 +2460,11 @@ priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: Bi
                 BirOp.MakeTuple { dst, ty, elems } => {
                     let dst_base = mips32_reg_lo(reg_offs, dst).to_i32()
                     for ei in 0u64..elems.len() {
-                        let off = field_offset(m, mut memo, ty, ei) ?? fail NativeGap.Layout(ty)
+                        let off = if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Array { elem, len } && ei < len.to_u64() {
+                            mips32_type_size(m, mut memo, elem)? * ei
+                        } else {
+                            field_offset(m, mut memo, ty, ei) ?? fail NativeGap.Layout(ty)
+                        }
                         let er = elems[ei]
                         let ety = if er.to_u64() < n_regs { f.reg_types[er.to_u64()] } else { 0u32 }
                         let ealign = mips32_type_align(m, mut memo, ety)?
@@ -3677,6 +3681,14 @@ priv fn lower_mips32_fn(mut a: Mips32Asm, m: BirModule, mut memo: AbiMemo, f: Bi
                     let target_sym = mips32_sym_name(m, syms, code)
                     mips_la_sym(mut a, MipsReg.T0, target_sym)
                     mips_sw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, dst), MipsReg.Fp)
+                    mips_sw(mut a, MipsReg.Zero, mips32_reg_hi(reg_offs, dst), MipsReg.Fp)
+                }
+                BirOp.MakeStackFn { dst, code, captures } => {
+                    if captures.len() > 0u64 { fail NativeGap.Target(.UnsupportedTarget) }
+                    let target_sym = mips32_sym_name(m, syms, code)
+                    mips_la_sym(mut a, MipsReg.T0, target_sym)
+                    mips_sw(mut a, MipsReg.T0, mips32_reg_lo(reg_offs, dst), MipsReg.Fp)
+                    mips_sw(mut a, MipsReg.Zero, mips32_reg_hi(reg_offs, dst), MipsReg.Fp)
                 }
                 BirOp.Call { dst, callee, args } => {
                     let sret_o: Option<i16> = if dst.to_u64() < n_regs && mips32_is_aggregate_ret(m, mut memo, f.reg_types[dst.to_u64()])? {
