@@ -1,0 +1,36 @@
+/// Torture t04: Bare-metal `allegrex-none` + `@align(64) @section(".dma_buf") @used` +
+/// zero-`jal` anti-DSE/anti-CSE MMIO + named-const `cache`/`mfc0`/`mtc0` + `.S` companion.
+namespace allegrex_t04
+
+@align(64)
+@section(".dma_buf")
+@used
+const DMA_RING_T04: [u32; 16] = [
+    0xDEAD_0001u32, 0xDEAD_0002u32, 0xDEAD_0003u32, 0xDEAD_0004u32,
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+]
+
+const DCACHE_WB: u32 = 0x1Au32
+const ICACHE_INVAL: u32 = 0x08u32
+const CP0_COUNT: u32 = 9u32
+const CP0_EPC: u32 = 14u32
+
+@export("t04_mmio_and_cache")
+pub fn t04_mmio_and_cache(reg_addr: u32, line_addr: u32, val: u32) -> u32 {
+    provide { std.Unsafe } {
+        std.arch.mips32.volatile_store_u32(reg_addr, val)
+        std.arch.mips32.volatile_store_u32(reg_addr, val ^ 0xFFFFu32)
+        std.arch.mips32.sync()
+        std.arch.mips32.cache_op(DCACHE_WB, line_addr.to_u64())
+        std.arch.mips32.cache_op(ICACHE_INVAL, line_addr.to_u64())
+        let r1 = std.arch.mips32.volatile_load_u32(reg_addr)
+        let r2 = std.arch.mips32.volatile_load_u32(reg_addr)
+        let cnt = std.arch.mips32.mfc0(CP0_COUNT, 0u32)
+        std.arch.mips32.mtc0(CP0_EPC, 0u32, cnt)
+        r1 + r2 + cnt + DMA_RING_T04[0]
+    }
+}
+
+pub fn main() {
+    let _ = t04_mmio_and_cache(0x4000_0000u32, 0x8800_0000u32, DMA_RING_T04[0])
+}

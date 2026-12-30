@@ -1,0 +1,196 @@
+/// Hardened MIPS32 / Allegrex CC flag, `.S` companion, and linker-policy tests
+/// (mirror of `compiler/emit/cc_tests.blood`).
+namespace blood.emit;
+
+priv fn mcc_has_flag(flags: Vec<str>, want: str) -> bool {
+    for f in flags { if f == want { return true } }
+    false
+}
+
+test "mips32 cc: psp target_forward_flags emits -march=mips2, -mabi=32, -msingle-float, -mfp32, -mno-abicalls, -fno-pic, -G0 and ZERO -fPIC" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-march=mips2")
+    assert mcc_has_flag(flags, "-mabi=32")
+    assert mcc_has_flag(flags, "-msingle-float")
+    assert mcc_has_flag(flags, "-mfp32")
+    assert mcc_has_flag(flags, "-mno-abicalls")
+    assert mcc_has_flag(flags, "-fno-pic")
+    assert mcc_has_flag(flags, "-G0")
+    assert !mcc_has_flag(flags, "-fPIC")
+    assert !mcc_has_flag(flags, "-mcpu=mips32r2")
+}
+
+test "mips32 cc: psp-kernel target_forward_flags emits identical Allegrex safe flags and ZERO -fPIC" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-march=mips2")
+    assert mcc_has_flag(flags, "-msingle-float")
+    assert mcc_has_flag(flags, "-mno-abicalls")
+    assert mcc_has_flag(flags, "-fno-pic")
+    assert mcc_has_flag(flags, "-G0")
+    assert !mcc_has_flag(flags, "-fPIC")
+}
+
+test "mips32 cc: allegrex-none target_forward_flags emits Allegrex bare-metal flags and ZERO -fPIC" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-march=mips2")
+    assert mcc_has_flag(flags, "-msingle-float")
+    assert mcc_has_flag(flags, "-mno-abicalls")
+    assert mcc_has_flag(flags, "-fno-pic")
+    assert mcc_has_flag(flags, "-G0")
+    assert !mcc_has_flag(flags, "-fPIC")
+}
+
+test "mips32 cc: mipsel-unknown-none (Generic) suppresses -msingle-float and -fPIC" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert !mcc_has_flag(flags, "-msingle-float")
+    assert !mcc_has_flag(flags, "-fPIC")
+}
+
+test "mips32 cc: short aliases psp, psp-kernel, allegrex-none resolve cleanly with -G0 and ZERO -fPIC" {
+    for alias in ["psp", "psp-kernel", "allegrex-none"] {
+        let .Some(spec) = compiler.target_from_name_or_triple(alias) else { assert false; return }
+        let flags = target_forward_flags(compiler.target_profile(spec.llvm_target()))
+        assert mcc_has_flag(flags, "-mabi=32")
+        assert mcc_has_flag(flags, "-G0")
+        assert !mcc_has_flag(flags, "-fPIC")
+    }
+}
+
+test "mips32 cc: Release and Dev modes both suppress -fPIC on Elf32Mips" {
+    for purpose in [blood.drive_core.EmitPurpose.Release, blood.drive_core.EmitPurpose.Dev, blood.drive_core.EmitPurpose.Test] {
+        for target in ["psp", "psp-kernel", "allegrex-none", "mipsel-none"] {
+            let flags = emit_cc_flags_for_cpu(purpose, target, "generic", .Off)
+            assert !mcc_has_flag(flags, "-fPIC")
+        }
+    }
+}
+
+// --- Expanded MIPS32 CC & target flag matrix ---
+test "mips32 cc MipselPsp forward flag -march=mips2 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-march=mips2") == true
+}
+test "mips32 cc MipselPsp forward flag -mabi=32 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-mabi=32") == true
+}
+test "mips32 cc MipselPsp forward flag -msingle-float == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-msingle-float") == true
+}
+test "mips32 cc MipselPsp forward flag -mfp32 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-mfp32") == true
+}
+test "mips32 cc MipselPsp forward flag -mno-abicalls == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-mno-abicalls") == true
+}
+test "mips32 cc MipselPsp forward flag -fno-pic == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-fno-pic") == true
+}
+test "mips32 cc MipselPsp forward flag -G0 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPsp))
+    assert mcc_has_flag(flags, "-G0") == true
+}
+test "mips32 cc MipselPsp cc_emit_target_spec resolves mipsel-sony-psp" {
+    let .Some(spec) = cc_emit_target_spec("mipsel-sony-psp") else { assert false; return }
+    assert spec.llvm_target() == compiler.LlvmTarget.MipselPsp
+}
+test "mips32 cc MipselPspKernel forward flag -march=mips2 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-march=mips2") == true
+}
+test "mips32 cc MipselPspKernel forward flag -mabi=32 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-mabi=32") == true
+}
+test "mips32 cc MipselPspKernel forward flag -msingle-float == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-msingle-float") == true
+}
+test "mips32 cc MipselPspKernel forward flag -mfp32 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-mfp32") == true
+}
+test "mips32 cc MipselPspKernel forward flag -mno-abicalls == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-mno-abicalls") == true
+}
+test "mips32 cc MipselPspKernel forward flag -fno-pic == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-fno-pic") == true
+}
+test "mips32 cc MipselPspKernel forward flag -G0 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselPspKernel))
+    assert mcc_has_flag(flags, "-G0") == true
+}
+test "mips32 cc MipselPspKernel cc_emit_target_spec resolves mipsel-sony-psp-kernel" {
+    let .Some(spec) = cc_emit_target_spec("mipsel-sony-psp-kernel") else { assert false; return }
+    assert spec.llvm_target() == compiler.LlvmTarget.MipselPspKernel
+}
+test "mips32 cc MipselAllegrexNone forward flag -march=mips2 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-march=mips2") == true
+}
+test "mips32 cc MipselAllegrexNone forward flag -mabi=32 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-mabi=32") == true
+}
+test "mips32 cc MipselAllegrexNone forward flag -msingle-float == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-msingle-float") == true
+}
+test "mips32 cc MipselAllegrexNone forward flag -mfp32 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-mfp32") == true
+}
+test "mips32 cc MipselAllegrexNone forward flag -mno-abicalls == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-mno-abicalls") == true
+}
+test "mips32 cc MipselAllegrexNone forward flag -fno-pic == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-fno-pic") == true
+}
+test "mips32 cc MipselAllegrexNone forward flag -G0 == true" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert mcc_has_flag(flags, "-G0") == true
+}
+test "mips32 cc MipselAllegrexNone cc_emit_target_spec resolves mipsel-allegrex-none" {
+    let .Some(spec) = cc_emit_target_spec("mipsel-allegrex-none") else { assert false; return }
+    assert spec.llvm_target() == compiler.LlvmTarget.MipselAllegrexNone
+}
+test "mips32 cc MipselNone forward flag -march=mips2 == false" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert mcc_has_flag(flags, "-march=mips2") == false
+}
+test "mips32 cc MipselNone forward flag -mabi=32 == false" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert mcc_has_flag(flags, "-mabi=32") == false
+}
+test "mips32 cc MipselNone forward flag -msingle-float == false" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert mcc_has_flag(flags, "-msingle-float") == false
+}
+test "mips32 cc MipselNone forward flag -mfp32 == false" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert mcc_has_flag(flags, "-mfp32") == false
+}
+test "mips32 cc MipselNone forward flag -mno-abicalls == false" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert mcc_has_flag(flags, "-mno-abicalls") == false
+}
+test "mips32 cc MipselNone forward flag -fno-pic == false" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert mcc_has_flag(flags, "-fno-pic") == false
+}
+test "mips32 cc MipselNone forward flag -G0 == false" {
+    let flags = target_forward_flags(compiler.target_profile(.MipselNone))
+    assert mcc_has_flag(flags, "-G0") == false
+}
+test "mips32 cc MipselNone cc_emit_target_spec resolves mipsel-unknown-none" {
+    let .Some(spec) = cc_emit_target_spec("mipsel-unknown-none") else { assert false; return }
+    assert spec.llvm_target() == compiler.LlvmTarget.MipselNone
+}

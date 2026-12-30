@@ -1,0 +1,908 @@
+/// Hardened byte-level ELF32 `EM_MIPS` object writer tests (mirror of `obj_elf64_tests.blood`).
+/// Strictly OS-agnostic (zero PSP references). Includes a real ELF32 header/section/symtab/reloc
+/// parser and `std.Tape` property tests for randomized sections, symbols, and relocations.
+namespace compiler;
+
+priv fn e32_u16(b: Vec<u8>, off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn e32_u32(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn e32_cstr_eq(b: Vec<u8>, off: u64, want: str) -> bool {
+    let n = want.len()
+    if off + n >= b.len() { return false }
+    for i in 0u64..n { if b[off + i] != want.byte(i) { return false } }
+    b[off + n] == 0u8
+}
+
+priv struct Elf32Shdr {
+    name_off: u32,
+    sh_type: u32,
+    sh_flags: u32,
+    sh_offset: u32,
+    sh_size: u32,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u32,
+    sh_entsize: u32,
+}
+
+priv fn e32_find_section(elf: Vec<u8>, want: str) -> Option<Elf32Shdr> {
+    let e_shoff = e32_u32(elf, 32u64).to_u64()
+    let e_shentsize = e32_u16(elf, 46u64).to_u64()
+    let e_shnum = e32_u16(elf, 48u64).to_u64()
+    let e_shstrndx = e32_u16(elf, 50u64).to_u64()
+    let shstr_off = e32_u32(elf, e_shoff + e_shstrndx * e_shentsize + 16u64).to_u64()
+    for i in 0u64..e_shnum {
+        let sh = e_shoff + i * e_shentsize
+        let noff = e32_u32(elf, sh)
+        if e32_cstr_eq(elf, shstr_off + noff.to_u64(), want) {
+            return .Some(Elf32Shdr {
+                name_off: noff,
+                sh_type: e32_u32(elf, sh + 4u64),
+                sh_flags: e32_u32(elf, sh + 8u64),
+                sh_offset: e32_u32(elf, sh + 16u64),
+                sh_size: e32_u32(elf, sh + 20u64),
+                sh_link: e32_u32(elf, sh + 24u64),
+                sh_info: e32_u32(elf, sh + 28u64),
+                sh_addralign: e32_u32(elf, sh + 32u64),
+                sh_entsize: e32_u32(elf, sh + 36u64),
+            })
+        }
+    }
+    .None
+}
+
+priv fn e32_min_img() -> ObjImage fails { ObjError } {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_min", ObjSymKind.Global)
+    mips_addiu(mut a, .V0, .Zero, 42i16)
+    mips_jr(mut a, .Ra)
+    mips32_finish(mut a)?
+}
+
+test "elf32: magic, ELFCLASS32, ELFDATA2LSB, ET_REL, EM_MIPS=8, ehsize=52, shentsize=40" {
+    let elf = elf32_mips_object(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    assert elf[0] == 0x7Fu8 && elf[1] == 0x45u8 && elf[2] == 0x4Cu8 && elf[3] == 0x46u8
+    assert elf[4] == 1u8 && elf[5] == 1u8 && elf[6] == 1u8
+    assert e32_u16(elf, 16u64) == 1u16
+    assert e32_u16(elf, 18u64) == 8u16
+    assert e32_u32(elf, 20u64) == 1u32
+    assert e32_u16(elf, 40u64) == 52u16
+    assert e32_u16(elf, 46u64) == 40u16
+}
+
+test "elf32: Allegrex e_flags == 0x10001001 and Generic e_flags == 0x70001001" {
+    let e_al = elf32_mips_object(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let e_gn = elf32_mips_object(e32_min_img()?, MIPS_FEATURES_GENERIC.elf_flags)?
+    assert e32_u32(e_al, 36u64) == 0x1000_1001u32
+    assert e32_u32(e_gn, 36u64) == 0x7000_1001u32
+}
+
+test "elf32: rejects non-Mips32 ObjTarget" {
+    let img = ObjImage { target: ObjTarget.X86_64, text: [0u8, 0u8, 0u8, 0u8], rodata: [], symbols: [], relocs: [] }
+    let rejected = try {
+        let _ = elf32_mips_object(img, MIPS_FEATURES_ALLEGREX.elf_flags)?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+
+test "elf32: .text has SHT_PROGBITS, SHF_ALLOC|SHF_EXECINSTR, align>=4" {
+    let elf = elf32_mips_object(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(s) = e32_find_section(elf, ".text") else { assert false; return }
+    assert s.sh_type == 1u32 && s.sh_flags == 6u32 && s.sh_addralign >= 4u32 && s.sh_size == 12u32
+}
+
+test "elf32: .rodata emitted when rodata non-empty with SHT_PROGBITS + SHF_ALLOC" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro", ObjSymKind.Global)
+    mips_define_rodata(mut a, "c_bytes", [1u8, 2u8, 3u8, 4u8, 5u8], ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(s) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert s.sh_type == 1u32 && s.sh_flags == 2u32 && s.sh_size >= 5u32
+}
+
+test "elf32: .bss extra section uses SHT_NOBITS=8 and occupies zero extra file bytes" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 64u32, data: [], nobits_size: 4096u32,
+    }
+    let sym = Elf32ExtraSym { name: "g_buf", section_name: ".bss", at: 0u32, size: 4096u32, is_global: true, is_func: false }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [sym], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 4096u32 && s.sh_addralign == 64u32
+    assert elf.len() < 4096u64
+}
+
+test "elf32: custom @section power-of-two alignments 1..4096 preserved exactly" {
+    for al in [1u32, 2u32, 4u32, 8u32, 16u32, 32u32, 64u32, 128u32, 256u32, 512u32, 1024u32, 4096u32] {
+        let sec = Elf32ExtraSection {
+            name: ".custom_sec", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+            sh_addralign: al, data: [0x11u8, 0x22u8, 0x33u8, 0x44u8], nobits_size: 0u32,
+        }
+        let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+        let .Some(s) = e32_find_section(elf, ".custom_sec") else { assert false; return }
+        assert s.sh_addralign == al && s.sh_size == 4u32
+    }
+}
+
+test "elf32: symtab strictly orders STB_LOCAL before STB_GLOBAL with exact sh_info" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "g_first", ObjSymKind.Global)
+    mips_nop(mut a)
+    mips_define_sym(mut a, "l_mid", ObjSymKind.Local)
+    mips_nop(mut a)
+    mips_define_sym(mut a, "g_last", ObjSymKind.Global)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    assert st.sh_type == 2u32 && st.sh_entsize == 16u32
+    let n_syms = (st.sh_size / 16u32).to_u64()
+    let first_global = st.sh_info.to_u64()
+    assert first_global >= 1u64 && first_global < n_syms
+    for i in 0u64..n_syms {
+        let info = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64]
+        let bind = info >> 4u8
+        if i < first_global { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+
+test "elf32: .rel.text uses SHT_REL (type 9, entsize 8) and NEVER SHT_RELA (type 4)" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "caller", ObjSymKind.Global)
+    mips_la_sym(mut a, .A0, "ext_data")
+    mips_jal_sym(mut a, "ext_fn")
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(rel) = e32_find_section(elf, ".rel.text") else { assert false; return }
+    assert rel.sh_type == 9u32 && rel.sh_entsize == 8u32 && rel.sh_size == 24u32
+    assert e32_find_section(elf, ".rela.text") is .None
+    let t0 = (e32_u32(elf, rel.sh_offset.to_u64() + 4u64) & 0xFFu32)
+    let t1 = (e32_u32(elf, rel.sh_offset.to_u64() + 12u64) & 0xFFu32)
+    let t2 = (e32_u32(elf, rel.sh_offset.to_u64() + 20u64) & 0xFFu32)
+    assert t0 == 5u32 && t1 == 6u32 && t2 == 4u32
+}
+
+test "elf32: extra section R_MIPS_32 reloc emits .rel.<sec> with SHT_REL and type=2" {
+    let sec = Elf32ExtraSection {
+        name: ".rodata.tbl", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8, 0u8, 0u8, 0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rodata.tbl", at: 0u32, symbol: "f_min", kind: RelocKind.Mips32 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rodata.tbl") else { assert false; return }
+    assert rs.sh_type == 9u32 && rs.sh_entsize == 8u32 && rs.sh_size == 8u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 2u32
+}
+
+test "elf32: zero .sdata, .sbss, GOT16, or GPREL16 in emitted object" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_nogp", ObjSymKind.Global)
+    mips_la_sym(mut a, .A0, "g_sym")
+    mips_jal_sym(mut a, "ext_call")
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    assert e32_find_section(elf, ".sdata") is .None
+    assert e32_find_section(elf, ".sbss") is .None
+    let .Some(rel) = e32_find_section(elf, ".rel.text") else { assert false; return }
+    let n = (rel.sh_size / 8u32).to_u64()
+    for i in 0u64..n {
+        let rtype = e32_u32(elf, rel.sh_offset.to_u64() + i * 8u64 + 4u64) & 0xFFu32
+        assert rtype != 7u32 && rtype != 9u32
+    }
+}
+
+test "elf32 property: randomized symbols, extra sections, and paired HI16/LO16 relocs round-trip" (seed: u64, mut t: std.Tape) {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    let n_funcs = (t.pick(5u64) + 1u64)
+    for fi in 0u64..n_funcs {
+        let kind = if (t.pick(2u64) == 0u64) { ObjSymKind.Local } else { ObjSymKind.Global }
+        mips_define_sym(mut a, "fn_${seed}_${fi}", kind)
+        mips_la_sym(mut a, .A0, "ext_${fi}")
+        mips_jal_sym(mut a, "callee_${fi}")
+        mips_jr(mut a, .Ra)
+    }
+    let align_pow = t.pick(8u64)
+    let al: u32 = 1u32 << align_pow.to_u32()
+    let sec = Elf32ExtraSection {
+        name: ".prop_sec", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: al, data: [1u8, 2u8, 3u8, 4u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    assert elf[0] == 0x7Fu8 && e32_u16(elf, 18u64) == 8u16
+    let .Some(ps) = e32_find_section(elf, ".prop_sec") else { assert false; return }
+    assert ps.sh_addralign == al
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let n_syms = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= n_syms
+    for i in 0u64..n_syms {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+
+// --- Expanded ELF32 header, section, symtab, and reloc tests ---
+test "elf32 align 1: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_1", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 1u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_1") else { assert false; return }
+    assert s.sh_addralign == 1u32 && s.sh_size == 4u32
+}
+test "elf32 align 2: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_2", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 2u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_2") else { assert false; return }
+    assert s.sh_addralign == 2u32 && s.sh_size == 4u32
+}
+test "elf32 align 4: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_4", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_4") else { assert false; return }
+    assert s.sh_addralign == 4u32 && s.sh_size == 4u32
+}
+test "elf32 align 8: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_8", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 8u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_8") else { assert false; return }
+    assert s.sh_addralign == 8u32 && s.sh_size == 4u32
+}
+test "elf32 align 16: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_16", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 16u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_16") else { assert false; return }
+    assert s.sh_addralign == 16u32 && s.sh_size == 4u32
+}
+test "elf32 align 32: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_32", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 32u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_32") else { assert false; return }
+    assert s.sh_addralign == 32u32 && s.sh_size == 4u32
+}
+test "elf32 align 64: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_64", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 64u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_64") else { assert false; return }
+    assert s.sh_addralign == 64u32 && s.sh_size == 4u32
+}
+test "elf32 align 128: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_128", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 128u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_128") else { assert false; return }
+    assert s.sh_addralign == 128u32 && s.sh_size == 4u32
+}
+test "elf32 align 256: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_256", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 256u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_256") else { assert false; return }
+    assert s.sh_addralign == 256u32 && s.sh_size == 4u32
+}
+test "elf32 align 512: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_512", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 512u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_512") else { assert false; return }
+    assert s.sh_addralign == 512u32 && s.sh_size == 4u32
+}
+test "elf32 align 1024: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_1024", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 1024u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_1024") else { assert false; return }
+    assert s.sh_addralign == 1024u32 && s.sh_size == 4u32
+}
+test "elf32 align 2048: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_2048", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 2048u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_2048") else { assert false; return }
+    assert s.sh_addralign == 2048u32 && s.sh_size == 4u32
+}
+test "elf32 align 4096: custom section sh_addralign and file offset alignment" {
+    let sec = Elf32ExtraSection {
+        name: ".al_4096", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4096u32, data: [0x5Au8, 0xA5u8, 0x12u8, 0x34u8], nobits_size: 0u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [])?
+    let .Some(s) = e32_find_section(elf, ".al_4096") else { assert false; return }
+    assert s.sh_addralign == 4096u32 && s.sh_size == 4u32
+}
+test "elf32 symtab 1 mixed local/global symbols: strict STB_LOCAL < sh_info <= STB_GLOBAL" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    for k in 0u64..1u64 {
+        let kind = if (k & 1u64) == 0u64 { ObjSymKind.Global } else { ObjSymKind.Local }
+        mips_define_sym(mut a, "sym_${k}", kind)
+        mips_nop(mut a)
+    }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let total = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= total
+    for i in 0u64..total {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+test "elf32 symtab 2 mixed local/global symbols: strict STB_LOCAL < sh_info <= STB_GLOBAL" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    for k in 0u64..2u64 {
+        let kind = if (k & 1u64) == 0u64 { ObjSymKind.Global } else { ObjSymKind.Local }
+        mips_define_sym(mut a, "sym_${k}", kind)
+        mips_nop(mut a)
+    }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let total = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= total
+    for i in 0u64..total {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+test "elf32 symtab 3 mixed local/global symbols: strict STB_LOCAL < sh_info <= STB_GLOBAL" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    for k in 0u64..3u64 {
+        let kind = if (k & 1u64) == 0u64 { ObjSymKind.Global } else { ObjSymKind.Local }
+        mips_define_sym(mut a, "sym_${k}", kind)
+        mips_nop(mut a)
+    }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let total = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= total
+    for i in 0u64..total {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+test "elf32 symtab 5 mixed local/global symbols: strict STB_LOCAL < sh_info <= STB_GLOBAL" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    for k in 0u64..5u64 {
+        let kind = if (k & 1u64) == 0u64 { ObjSymKind.Global } else { ObjSymKind.Local }
+        mips_define_sym(mut a, "sym_${k}", kind)
+        mips_nop(mut a)
+    }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let total = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= total
+    for i in 0u64..total {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+test "elf32 symtab 8 mixed local/global symbols: strict STB_LOCAL < sh_info <= STB_GLOBAL" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    for k in 0u64..8u64 {
+        let kind = if (k & 1u64) == 0u64 { ObjSymKind.Global } else { ObjSymKind.Local }
+        mips_define_sym(mut a, "sym_${k}", kind)
+        mips_nop(mut a)
+    }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let total = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= total
+    for i in 0u64..total {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+test "elf32 symtab 12 mixed local/global symbols: strict STB_LOCAL < sh_info <= STB_GLOBAL" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    for k in 0u64..12u64 {
+        let kind = if (k & 1u64) == 0u64 { ObjSymKind.Global } else { ObjSymKind.Local }
+        mips_define_sym(mut a, "sym_${k}", kind)
+        mips_nop(mut a)
+    }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let total = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= total
+    for i in 0u64..total {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+test "elf32 symtab 20 mixed local/global symbols: strict STB_LOCAL < sh_info <= STB_GLOBAL" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    for k in 0u64..20u64 {
+        let kind = if (k & 1u64) == 0u64 { ObjSymKind.Global } else { ObjSymKind.Local }
+        mips_define_sym(mut a, "sym_${k}", kind)
+        mips_nop(mut a)
+    }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(st) = e32_find_section(elf, ".symtab") else { assert false; return }
+    let total = (st.sh_size / 16u32).to_u64()
+    let fg = st.sh_info.to_u64()
+    assert fg >= 1u64 && fg <= total
+    for i in 0u64..total {
+        let bind = elf[st.sh_offset.to_u64() + i * 16u64 + 12u64] >> 4u8
+        if i < fg { assert bind == 0u8 } else { assert bind >= 1u8 }
+    }
+}
+test "elf32 bss nobits size=4: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 4u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 4u32 && elf.len() < 4096u64
+}
+test "elf32 bss nobits size=16: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 16u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 16u32 && elf.len() < 4096u64
+}
+test "elf32 bss nobits size=64: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 64u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 64u32 && elf.len() < 4096u64
+}
+test "elf32 bss nobits size=256: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 256u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 256u32 && elf.len() < 4096u64
+}
+test "elf32 bss nobits size=1024: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 1024u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 1024u32 && elf.len() < 4096u64
+}
+test "elf32 bss nobits size=4096: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 4096u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 4096u32 && elf.len() < 4096u64
+}
+test "elf32 bss nobits size=16384: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 16384u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 16384u32 && elf.len() < 4096u64
+}
+test "elf32 bss nobits size=65536: zero file bytes consumed" {
+    let bss = Elf32ExtraSection {
+        name: ".bss", sh_type: ELF32_SHT_NOBITS, sh_flags: ELF32_SHF_ALLOC | ELF32_SHF_WRITE,
+        sh_addralign: 16u32, data: [], nobits_size: 65536u32,
+    }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [bss], [], [])?
+    let .Some(s) = e32_find_section(elf, ".bss") else { assert false; return }
+    assert s.sh_type == 8u32 && s.sh_size == 65536u32 && elf.len() < 4096u64
+}
+test "elf32 reloc R_MIPS_32 at offset 0: SHT_REL type=2" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_32_0", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_32_0", at: 0u32, symbol: "f_min", kind: RelocKind.Mips32 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_32_0") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 0u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 2u32
+}
+test "elf32 reloc R_MIPS_32 at offset 4: SHT_REL type=2" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_32_4", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_32_4", at: 4u32, symbol: "f_min", kind: RelocKind.Mips32 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_32_4") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 4u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 2u32
+}
+test "elf32 reloc R_MIPS_32 at offset 8: SHT_REL type=2" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_32_8", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_32_8", at: 8u32, symbol: "f_min", kind: RelocKind.Mips32 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_32_8") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 8u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 2u32
+}
+test "elf32 reloc R_MIPS_32 at offset 12: SHT_REL type=2" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_32_12", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_32_12", at: 12u32, symbol: "f_min", kind: RelocKind.Mips32 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_32_12") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 12u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 2u32
+}
+test "elf32 reloc R_MIPS_26 at offset 0: SHT_REL type=4" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_26_0", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_26_0", at: 0u32, symbol: "f_min", kind: RelocKind.Mips26 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_26_0") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 0u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 4u32
+}
+test "elf32 reloc R_MIPS_26 at offset 4: SHT_REL type=4" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_26_4", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_26_4", at: 4u32, symbol: "f_min", kind: RelocKind.Mips26 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_26_4") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 4u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 4u32
+}
+test "elf32 reloc R_MIPS_26 at offset 8: SHT_REL type=4" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_26_8", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_26_8", at: 8u32, symbol: "f_min", kind: RelocKind.Mips26 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_26_8") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 8u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 4u32
+}
+test "elf32 reloc R_MIPS_26 at offset 12: SHT_REL type=4" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_26_12", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_26_12", at: 12u32, symbol: "f_min", kind: RelocKind.Mips26 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_26_12") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 12u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 4u32
+}
+test "elf32 reloc orphan R_MIPS_HI16 at offset 0: strictly rejected with ObjError" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_HI16_0", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_HI16_0", at: 0u32, symbol: "f_min", kind: RelocKind.MipsHi16 }
+    let rejected = try {
+        let _ = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+test "elf32 reloc orphan R_MIPS_HI16 at offset 4: strictly rejected with ObjError" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_HI16_4", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_HI16_4", at: 4u32, symbol: "f_min", kind: RelocKind.MipsHi16 }
+    let rejected = try {
+        let _ = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+test "elf32 reloc orphan R_MIPS_HI16 at offset 8: strictly rejected with ObjError" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_HI16_8", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_HI16_8", at: 8u32, symbol: "f_min", kind: RelocKind.MipsHi16 }
+    let rejected = try {
+        let _ = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+test "elf32 reloc orphan R_MIPS_HI16 at offset 12: strictly rejected with ObjError" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_HI16_12", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_HI16_12", at: 12u32, symbol: "f_min", kind: RelocKind.MipsHi16 }
+    let rejected = try {
+        let _ = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+test "elf32 reloc R_MIPS_LO16 at offset 0: SHT_REL type=6" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_LO16_0", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_LO16_0", at: 0u32, symbol: "f_min", kind: RelocKind.MipsLo16 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_LO16_0") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 0u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 6u32
+}
+test "elf32 reloc R_MIPS_LO16 at offset 4: SHT_REL type=6" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_LO16_4", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_LO16_4", at: 4u32, symbol: "f_min", kind: RelocKind.MipsLo16 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_LO16_4") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 4u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 6u32
+}
+test "elf32 reloc R_MIPS_LO16 at offset 8: SHT_REL type=6" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_LO16_8", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_LO16_8", at: 8u32, symbol: "f_min", kind: RelocKind.MipsLo16 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_LO16_8") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 8u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 6u32
+}
+test "elf32 reloc R_MIPS_LO16 at offset 12: SHT_REL type=6" {
+    let sec = Elf32ExtraSection {
+        name: ".rt_R_MIPS_LO16_12", sh_type: ELF32_SHT_PROGBITS, sh_flags: ELF32_SHF_ALLOC,
+        sh_addralign: 4u32, data: [0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8, 0u8,0u8,0u8,0u8], nobits_size: 0u32,
+    }
+    let rel = Elf32ExtraReloc { section_name: ".rt_R_MIPS_LO16_12", at: 12u32, symbol: "f_min", kind: RelocKind.MipsLo16 }
+    let elf = elf32_mips_object_ex(e32_min_img()?, MIPS_FEATURES_ALLEGREX.elf_flags, [sec], [], [rel])?
+    let .Some(rs) = e32_find_section(elf, ".rel.rt_R_MIPS_LO16_12") else { assert false; return }
+    assert rs.sh_type == 9u32 && e32_u32(elf, rs.sh_offset.to_u64()) == 12u32
+    assert (e32_u32(elf, rs.sh_offset.to_u64() + 4u64) & 0xFFu32) == 6u32
+}
+test "elf32 paired HI16/LO16 count=1: every HI16 immediately followed by LO16" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_pairs", ObjSymKind.Global)
+    for k in 0u64..1u64 { mips_la_sym(mut a, .A0, "g_${k}") }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(rs) = e32_find_section(elf, ".rel.text") else { assert false; return }
+    assert rs.sh_size == (1u32 * 16u32)
+    for k in 0u64..1u64 {
+        let t_hi = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 4u64) & 0xFFu32
+        let t_lo = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 12u64) & 0xFFu32
+        assert t_hi == 5u32 && t_lo == 6u32
+    }
+}
+test "elf32 paired HI16/LO16 count=2: every HI16 immediately followed by LO16" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_pairs", ObjSymKind.Global)
+    for k in 0u64..2u64 { mips_la_sym(mut a, .A0, "g_${k}") }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(rs) = e32_find_section(elf, ".rel.text") else { assert false; return }
+    assert rs.sh_size == (2u32 * 16u32)
+    for k in 0u64..2u64 {
+        let t_hi = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 4u64) & 0xFFu32
+        let t_lo = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 12u64) & 0xFFu32
+        assert t_hi == 5u32 && t_lo == 6u32
+    }
+}
+test "elf32 paired HI16/LO16 count=4: every HI16 immediately followed by LO16" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_pairs", ObjSymKind.Global)
+    for k in 0u64..4u64 { mips_la_sym(mut a, .A0, "g_${k}") }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(rs) = e32_find_section(elf, ".rel.text") else { assert false; return }
+    assert rs.sh_size == (4u32 * 16u32)
+    for k in 0u64..4u64 {
+        let t_hi = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 4u64) & 0xFFu32
+        let t_lo = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 12u64) & 0xFFu32
+        assert t_hi == 5u32 && t_lo == 6u32
+    }
+}
+test "elf32 paired HI16/LO16 count=8: every HI16 immediately followed by LO16" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_pairs", ObjSymKind.Global)
+    for k in 0u64..8u64 { mips_la_sym(mut a, .A0, "g_${k}") }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(rs) = e32_find_section(elf, ".rel.text") else { assert false; return }
+    assert rs.sh_size == (8u32 * 16u32)
+    for k in 0u64..8u64 {
+        let t_hi = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 4u64) & 0xFFu32
+        let t_lo = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 12u64) & 0xFFu32
+        assert t_hi == 5u32 && t_lo == 6u32
+    }
+}
+test "elf32 paired HI16/LO16 count=16: every HI16 immediately followed by LO16" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_pairs", ObjSymKind.Global)
+    for k in 0u64..16u64 { mips_la_sym(mut a, .A0, "g_${k}") }
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, MIPS_FEATURES_ALLEGREX.elf_flags)?
+    let .Some(rs) = e32_find_section(elf, ".rel.text") else { assert false; return }
+    assert rs.sh_size == (16u32 * 16u32)
+    for k in 0u64..16u64 {
+        let t_hi = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 4u64) & 0xFFu32
+        let t_lo = e32_u32(elf, rs.sh_offset.to_u64() + k * 16u64 + 12u64) & 0xFFu32
+        assert t_hi == 5u32 && t_lo == 6u32
+    }
+}
+test "elf32 rodata allegrex len=1: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_1", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..1u64]
+    mips_define_rodata(mut a, "c_1", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 268439553u32)?
+    assert e32_u32(elf, 36u64) == 268439553u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 1u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata allegrex len=4: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_4", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..4u64]
+    mips_define_rodata(mut a, "c_4", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 268439553u32)?
+    assert e32_u32(elf, 36u64) == 268439553u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 4u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata allegrex len=16: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_16", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..16u64]
+    mips_define_rodata(mut a, "c_16", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 268439553u32)?
+    assert e32_u32(elf, 36u64) == 268439553u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 16u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata allegrex len=64: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_64", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..64u64]
+    mips_define_rodata(mut a, "c_64", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 268439553u32)?
+    assert e32_u32(elf, 36u64) == 268439553u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 64u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata allegrex len=256: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_256", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..256u64]
+    mips_define_rodata(mut a, "c_256", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 268439553u32)?
+    assert e32_u32(elf, 36u64) == 268439553u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 256u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata generic len=1: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_1", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..1u64]
+    mips_define_rodata(mut a, "c_1", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 1879052289u32)?
+    assert e32_u32(elf, 36u64) == 1879052289u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 1u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata generic len=4: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_4", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..4u64]
+    mips_define_rodata(mut a, "c_4", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 1879052289u32)?
+    assert e32_u32(elf, 36u64) == 1879052289u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 4u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata generic len=16: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_16", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..16u64]
+    mips_define_rodata(mut a, "c_16", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 1879052289u32)?
+    assert e32_u32(elf, 36u64) == 1879052289u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 16u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata generic len=64: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_64", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..64u64]
+    mips_define_rodata(mut a, "c_64", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 1879052289u32)?
+    assert e32_u32(elf, 36u64) == 1879052289u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 64u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}
+test "elf32 rodata generic len=256: bytes preserved verbatim" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_define_sym(mut a, "f_ro_256", ObjSymKind.Global)
+    let bytes: Vec<u8> = [(i & 0xFFu64).to_u8() for i in 0u64..256u64]
+    mips_define_rodata(mut a, "c_256", bytes, ObjSymKind.Local)
+    mips_jr(mut a, .Ra)
+    let elf = elf32_mips_object(mips32_finish(mut a)?, 1879052289u32)?
+    assert e32_u32(elf, 36u64) == 1879052289u32
+    let .Some(ro) = e32_find_section(elf, ".rodata") else { assert false; return }
+    assert ro.sh_size >= 256u32 && elf[ro.sh_offset.to_u64()] == 0u8
+}

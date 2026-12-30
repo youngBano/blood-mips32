@@ -1,0 +1,75 @@
+/// Torture t01: O32 C11 <-> Blood ABI torture under canary.S.
+/// Exercises 0..8 arg combos (i8..i64, f32, f64), 64-bit pair alignment, by-value structs,
+/// sret returns, and deep callee-saved register pressure across C <-> Blood calls.
+namespace psp_torture_01
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+    fn sum6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 = "psp_test_sum6"
+    fn f64_mul_add(a: f64, b: f64, c: f64) -> f64 = "psp_test_f64_mul_add"
+}
+
+@repr(C) @derive(Copy)
+struct Pair8 { a: i32, b: i32 }
+
+@repr(C) @derive(Copy)
+struct Quad16 { a: i32, b: i32, c: i32, d: i32 }
+
+priv fn mix_i64_align(tag: i32, x: i64, mid: i32, y: i64) -> i64 {
+    let t = std.i32.black_box(tag).to_i64()
+    let bx = std.i64.black_box(x)
+    let bm = std.i32.black_box(mid).to_i64()
+    let by = std.i64.black_box(y)
+    (bx + by) ^ (t * 17i64 + bm * 31i64)
+}
+
+priv fn mix_f32_rules(a: f32, b: f32, k: i32, c: f32) -> i32 {
+    let ba = std.f32.black_box(a)
+    let bb = std.f32.black_box(b)
+    let bk = std.i32.black_box(k)
+    let bc = std.f32.black_box(c)
+    ((ba + bb) * bc).to_i32() + bk
+}
+
+priv fn make_quad(x: i32, y: i32) -> Quad16 {
+    let bx = std.i32.black_box(x)
+    let by = std.i32.black_box(y)
+    Quad16 { a: bx, b: by, c: bx + by, d: bx - by }
+}
+
+priv fn consume_pair_and_quad(p: Pair8, q: Quad16) -> i32 {
+    p.a * 3i32 + p.b * 5i32 + q.a + q.b * 2i32 + q.c * 3i32 + q.d * 4i32
+}
+
+priv fn callee_saved_pressure(n: i32, acc: i32) -> i32 needs { PspHarness } {
+    let s0 = std.i32.black_box(n + 1i32)
+    let s1 = std.i32.black_box(n * 3i32 + 2i32)
+    let s2 = std.i32.black_box(n * 5i32 + 3i32)
+    let s3 = std.i32.black_box(n * 7i32 + 4i32)
+    let s4 = std.i32.black_box(n * 11i32 + 5i32)
+    let s5 = std.i32.black_box(n * 13i32 + 6i32)
+    let c_sum = PspHarness.sum6(s0, s1, s2, s3, s4, s5)
+    let next = if n > 0i32 { callee_saved_pressure(n - 1i32, acc + c_sum) } else { acc + c_sum }
+    next + s0 - s1 + s2 - s3 + s4 - s5
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    provide { PspHarness } {
+        let r1 = PspHarness.sum6(1i32, 2i32, 3i32, 4i32, 5i32, 6i32)
+        let r2 = (mix_i64_align(7i32, 0x0000_0001_0000_0002i64, 9i32, 0x0000_0003_0000_0004i64) & 0x7FFF_FFFFi64).to_i32()
+        let r3 = mix_f32_rules(2.5f32, 1.5f32, 10i32, 3.0f32)
+        let d_fma = PspHarness.f64_mul_add(std.f64.black_box(3.5), std.f64.black_box(4.0), std.f64.black_box(2.25))
+        let r4 = (d_fma * 4.0).to_i32()
+        let q = make_quad(12i32, 5i32)
+        let r5 = consume_pair_and_quad(Pair8 { a: 4i32, b: 9i32 }, q)
+        let r6 = callee_saved_pressure(4i32, 0i32)
+        PspHarness.log_i32(1i32, r1)
+        PspHarness.log_i32(2i32, r2)
+        PspHarness.log_i32(3i32, r3)
+        PspHarness.log_i32(4i32, r4)
+        PspHarness.log_i32(5i32, r5)
+        PspHarness.log_i32(6i32, r6)
+        (r1 + r2 + r3 + r4 + r5 + r6) & 0x7FFF_FFFFi32
+    }
+}

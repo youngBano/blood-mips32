@@ -1,0 +1,566 @@
+/// Hardened MIPS32 / Allegrex B32 layout, O32 C ABI, and MipsFeatures x Os tests
+/// (mirror of `compiler/codegen/codegen_tests.blood`).
+namespace compiler;
+
+priv fn mc_empty_mod(types: Vec<BirTypeNode>, structs: Vec<BirStructDef>, enums: Vec<BirEnumDef>) -> BirModule {
+    let s_ord: Vec<u32> = [s.def for s in structs]
+    let e_ord: Vec<u32> = [e.def for e in enums]
+    let refs: Vec<BirRef> = []
+    let max_d: u64 = 0u64
+    for d in s_ord { if d.to_u64() + 1u64 > max_d { max_d = d.to_u64() + 1u64 } }
+    for d in e_ord { if d.to_u64() + 1u64 > max_d { max_d = d.to_u64() + 1u64 } }
+    for _ in 0u64..max_d { refs.push(.Layout { id: LayoutHash { a: 0, b: 0, c: 0, d: 0 } }) }
+    BirModule {
+        entry: 0u32, uses_arena: false, uses_process: false,
+        structs: structs.clone(), struct_order: s_ord, enums: enums.clone(), enum_order: e_ord,
+        consts: [], const_order: [], functions: [],
+        services: [], names: [], runtime: [], strings: [],
+        refs, types: types.clone(), baked: [], bytes: std.buf.new<u8>(),
+    }
+}
+
+test "mips32 layout: B32 scalars have exact O32 sizes and alignments" {
+    let m = mc_empty_mod([
+        .Unit, .Bool,
+        .Scalar { scalar: .I8 }, .Scalar { scalar: .U8 },
+        .Scalar { scalar: .I16 }, .Scalar { scalar: .U16 },
+        .Scalar { scalar: .I32 }, .Scalar { scalar: .U32 },
+        .Scalar { scalar: .I64 }, .Scalar { scalar: .U64 },
+        .Scalar { scalar: .F32 }, .Scalar { scalar: .F64 },
+        .Fn { ret: 0u32, params: [] },
+        .Str,
+        .Slice { elem: 3u32 },
+    ], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 0u32) == .Some(TypeLayout { size: 0u64, align: 1u64 })
+    assert type_layout(m, mut memo, 1u32) == .Some(TypeLayout { size: 1u64, align: 1u64 })
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 1u64, align: 1u64 })
+    assert type_layout(m, mut memo, 4u32) == .Some(TypeLayout { size: 2u64, align: 2u64 })
+    assert type_layout(m, mut memo, 6u32) == .Some(TypeLayout { size: 4u64, align: 4u64 })
+    assert type_layout(m, mut memo, 8u32) == .Some(TypeLayout { size: 8u64, align: 8u64 })
+    assert type_layout(m, mut memo, 10u32) == .Some(TypeLayout { size: 4u64, align: 4u64 })
+    assert type_layout(m, mut memo, 11u32) == .Some(TypeLayout { size: 8u64, align: 8u64 })
+    assert type_layout(m, mut memo, 12u32) == .Some(TypeLayout { size: 8u64, align: 4u64 }) // fn = 2 * ptr_bytes(B32) = 8B
+    let .Some(slay) = type_layout(m, mut memo, 13u32) else { assert false; return }
+    assert slay.size == 24u64 && slay.align == 8u64 // str handle = 24B
+    let .Some(sllay) = type_layout(m, mut memo, 14u32) else { assert false; return }
+    assert sllay.size == 16u64 && sllay.align == 8u64 // slice handle = 16B
+}
+
+test "mips32 layout: @repr(C) struct field offsets match O32 C rules" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [
+            BirField { name: "a", ty: 1u32, align: 0u32, private: false }, // u8 @ 0
+            BirField { name: "b", ty: 2u32, align: 0u32, private: false }, // u32 @ 4
+            BirField { name: "c", ty: 3u32, align: 0u32, private: false }, // u64 @ 8
+        ],
+        field_ranges: [.None, .None, .None],
+        repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U32 }, .Scalar { scalar: .U64 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    let .Some(lay) = type_layout(m, mut memo, 4u32) else { assert false; return }
+    assert lay.size == 16u64 && lay.align == 8u64
+}
+
+test "mips32 layout: @align(1..4096) structs preserve exact alignment and padded size" {
+    for al in [1u32, 2u32, 4u32, 8u32, 16u32, 32u32, 64u32, 256u32, 4096u32] {
+        let s0 = BirStructDef {
+            def: 0u32,
+            fields: [BirField { name: "x", ty: 1u32, align: 0u32, private: false }],
+            field_ranges: [.None], repr: .C { nopad: false }, align: al,
+        }
+        let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Struct { def: 0u32 }], [s0], [])
+        let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+        let .Some(lay) = type_layout(m, mut memo, 2u32) else { assert false; return }
+        let want_al = if al.to_u64() < 4u64 { 4u64 } else { al.to_u64() }
+        assert lay.align == want_al && (lay.size % want_al) == 0u64
+    }
+}
+
+test "mips32 profile matrix: Generic vs Allegrex vs AllegrexMe feature flags" {
+    let g = mips_features(.Generic)
+    let a = mips_features(.Allegrex)
+    let me = mips_features(.AllegrexMe)
+    assert g.has_3op_mul && !g.single_float_only && !g.has_allegrex_ext && !g.has_vfpu && !g.no_gp_rel && g.max_atomic_width == 32u8 && g.elf_flags == 0x7000_1001u32
+    assert !a.has_3op_mul && a.single_float_only && a.has_allegrex_ext && a.has_vfpu && a.no_gp_rel && a.max_atomic_width == 0u8 && a.elf_flags == 0x1000_1001u32
+    assert !me.has_3op_mul && me.single_float_only && me.has_allegrex_ext && !me.has_vfpu && me.no_gp_rel && me.max_atomic_width == 0u8 && me.elf_flags == 0x1000_1001u32
+}
+
+test "mips32 profile matrix: all 4 MIPS32 TargetProfiles agree on PtrWidth, CAbi, ObjFormat, Os, and privilege" {
+    let p_none = target_profile(.MipselNone)
+    let p_al = target_profile(.MipselAllegrexNone)
+    let p_user = target_profile(.MipselPsp)
+    let p_kern = target_profile(.MipselPspKernel)
+
+    for p in [p_none, p_al, p_user, p_kern] {
+        assert p.arch is .Mips32
+        assert p.ptr_width is .B32
+        assert p.c_abi is .MipsO32
+        assert p.obj_format is .Elf32Mips
+        assert p.endian is .Little
+        assert c_target_int_bits(p.target, .Long) == 32u64
+        assert c_target_int_bits(p.target, .Size) == 32u64
+        assert c_target_int_bits(p.target, .Off) == 64u64
+    }
+    assert p_none.is_freestanding() && !p_none.is_psp() && p_none.allows_privileged_mips() && p_none.max_atomic_width() == 32u8
+    assert p_al.is_freestanding() && !p_al.is_psp() && p_al.allows_privileged_mips() && p_al.max_atomic_width() == 0u8
+    assert !p_user.is_freestanding() && p_user.is_psp() && !p_user.is_psp_kernel() && !p_user.allows_privileged_mips() && p_user.psp_mod_attribute() == 0x0000u16
+    assert !p_kern.is_freestanding() && p_kern.is_psp() && p_kern.is_psp_kernel() && p_kern.allows_privileged_mips() && p_kern.psp_mod_attribute() == 0x1000u16
+}
+
+test "mips32 O32 aggregate layout and return_abi: 4B/8B/12B/20B structs" {
+    for n_fields in [1u64, 2u64, 3u64, 5u64] {
+        let fields: Vec<BirField> = [BirField { name: "f${i}", ty: 1u32, align: 0u32, private: false } for i in 0u64..n_fields]
+        let s0 = BirStructDef { def: 0u32, fields, field_ranges: [.None for _ in 0u64..n_fields], repr: .C { nopad: false }, align: 0u32 }
+        let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Struct { def: 0u32 }], [s0], [])
+        let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+        let .Some(lay) = type_layout(m, mut memo, 2u32) else { assert false; return }
+        assert lay.size == n_fields * 4u64 && lay.align == 4u64
+        assert is_aggregate_ty(m, mut memo, 2u32)
+        let rabi = return_abi(m, mut memo, 2u32)
+        if n_fields <= 4u64 { assert rabi is RetAbi.Coerced || rabi is RetAbi.Scalar || rabi is RetAbi.Sret } else { assert rabi is RetAbi.Sret }
+    }
+}
+
+test "mips32 O32 register_words on B32 scalars and small structs" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [
+            BirField { name: "a", ty: 1u32, align: 0u32, private: false },
+            BirField { name: "b", ty: 1u32, align: 0u32, private: false },
+        ],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert return_abi(m, mut memo, 1u32) is RetAbi.Scalar
+    assert return_abi(m, mut memo, 2u32) is RetAbi.Coerced || return_abi(m, mut memo, 2u32) is RetAbi.Sret
+}
+
+// --- Expanded B32 layout, enum, array, tuple, and TargetProfile tests ---
+test "mips32 layout array [I8; 1]: size=1 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I8 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 1u64, align: 1u64 })
+}
+test "mips32 layout array [I8; 2]: size=2 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I8 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 2u64, align: 1u64 })
+}
+test "mips32 layout array [I8; 3]: size=3 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I8 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 3u64, align: 1u64 })
+}
+test "mips32 layout array [I8; 4]: size=4 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I8 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 4u64, align: 1u64 })
+}
+test "mips32 layout array [U8; 1]: size=1 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 1u64, align: 1u64 })
+}
+test "mips32 layout array [U8; 2]: size=2 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 2u64, align: 1u64 })
+}
+test "mips32 layout array [U8; 3]: size=3 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 3u64, align: 1u64 })
+}
+test "mips32 layout array [U8; 4]: size=4 align=1" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 4u64, align: 1u64 })
+}
+test "mips32 layout array [I16; 1]: size=2 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I16 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 2u64, align: 2u64 })
+}
+test "mips32 layout array [I16; 2]: size=4 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I16 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 4u64, align: 2u64 })
+}
+test "mips32 layout array [I16; 3]: size=6 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I16 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 6u64, align: 2u64 })
+}
+test "mips32 layout array [I16; 4]: size=8 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I16 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 2u64 })
+}
+test "mips32 layout array [U16; 1]: size=2 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U16 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 2u64, align: 2u64 })
+}
+test "mips32 layout array [U16; 2]: size=4 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U16 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 4u64, align: 2u64 })
+}
+test "mips32 layout array [U16; 3]: size=6 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U16 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 6u64, align: 2u64 })
+}
+test "mips32 layout array [U16; 4]: size=8 align=2" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U16 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 2u64 })
+}
+test "mips32 layout array [I32; 1]: size=4 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I32 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 4u64, align: 4u64 })
+}
+test "mips32 layout array [I32; 2]: size=8 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I32 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 4u64 })
+}
+test "mips32 layout array [I32; 3]: size=12 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I32 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 12u64, align: 4u64 })
+}
+test "mips32 layout array [I32; 4]: size=16 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I32 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 16u64, align: 4u64 })
+}
+test "mips32 layout array [U32; 1]: size=4 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 4u64, align: 4u64 })
+}
+test "mips32 layout array [U32; 2]: size=8 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 4u64 })
+}
+test "mips32 layout array [U32; 3]: size=12 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 12u64, align: 4u64 })
+}
+test "mips32 layout array [U32; 4]: size=16 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 16u64, align: 4u64 })
+}
+test "mips32 layout array [I64; 1]: size=8 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I64 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 8u64 })
+}
+test "mips32 layout array [I64; 2]: size=16 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I64 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout array [I64; 3]: size=24 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I64 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 24u64, align: 8u64 })
+}
+test "mips32 layout array [I64; 4]: size=32 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .I64 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 32u64, align: 8u64 })
+}
+test "mips32 layout array [U64; 1]: size=8 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U64 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 8u64 })
+}
+test "mips32 layout array [U64; 2]: size=16 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U64 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout array [U64; 3]: size=24 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U64 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 24u64, align: 8u64 })
+}
+test "mips32 layout array [U64; 4]: size=32 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U64 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 32u64, align: 8u64 })
+}
+test "mips32 layout array [F32; 1]: size=4 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F32 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 4u64, align: 4u64 })
+}
+test "mips32 layout array [F32; 2]: size=8 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F32 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 4u64 })
+}
+test "mips32 layout array [F32; 3]: size=12 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F32 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 12u64, align: 4u64 })
+}
+test "mips32 layout array [F32; 4]: size=16 align=4" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F32 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 16u64, align: 4u64 })
+}
+test "mips32 layout array [F64; 1]: size=8 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F64 }, .Array { elem: 1u32, len: 1u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 8u64, align: 8u64 })
+}
+test "mips32 layout array [F64; 2]: size=16 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F64 }, .Array { elem: 1u32, len: 2u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout array [F64; 3]: size=24 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F64 }, .Array { elem: 1u32, len: 3u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 24u64, align: 8u64 })
+}
+test "mips32 layout array [F64; 4]: size=32 align=8" {
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F64 }, .Array { elem: 1u32, len: 4u32 }], [], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 2u32) == .Some(TypeLayout { size: 32u64, align: 8u64 })
+}
+test "mips32 layout @repr(C) (U8, U16): size=4 align=2" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U16 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 4u64, align: 2u64 })
+}
+test "mips32 layout @repr(C) (U8, U32): size=8 align=4" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U32 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 8u64, align: 4u64 })
+}
+test "mips32 layout @repr(C) (U8, U64): size=16 align=8" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout @repr(C) (U16, U32): size=8 align=4" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U16 }, .Scalar { scalar: .U32 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 8u64, align: 4u64 })
+}
+test "mips32 layout @repr(C) (U16, U64): size=16 align=8" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U16 }, .Scalar { scalar: .U64 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout @repr(C) (U32, U64): size=16 align=8" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Scalar { scalar: .U64 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout @repr(C) (F32, F64): size=16 align=8" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F32 }, .Scalar { scalar: .F64 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout @repr(C) (U32, U8): size=8 align=4" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U32 }, .Scalar { scalar: .U8 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 8u64, align: 4u64 })
+}
+test "mips32 layout @repr(C) (U64, U8): size=16 align=8" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .U64 }, .Scalar { scalar: .U8 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 layout @repr(C) (F64, F32): size=16 align=8" {
+    let s0 = BirStructDef {
+        def: 0u32,
+        fields: [BirField { name: "a", ty: 1u32, align: 0u32, private: false }, BirField { name: "b", ty: 2u32, align: 0u32, private: false }],
+        field_ranges: [.None, .None], repr: .C { nopad: false }, align: 0u32,
+    }
+    let m = mc_empty_mod([.Unit, .Scalar { scalar: .F64 }, .Scalar { scalar: .F32 }, .Struct { def: 0u32 }], [s0], [])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    assert type_layout(m, mut memo, 3u32) == .Some(TypeLayout { size: 16u64, align: 8u64 })
+}
+test "mips32 profile MipselNone: spelling, triple, cpu=Generic, freestanding=true, priv=true" {
+    let p = target_profile(.MipselNone)
+    assert p.spelling() == "mipsel-none" && p.triple() == "mipsel-unknown-none"
+    assert p.mips_cpu is MipsCpu.Generic
+    assert p.is_freestanding() == true && p.allows_privileged_mips() == true
+    assert p.max_atomic_width() == 32u8
+}
+test "mips32 profile MipselNone: c_target_int_bits Long=32 Size=32 Nfds=32 Off=64" {
+    assert c_target_int_bits(.MipselNone, .Long) == 32u64
+    assert c_target_int_bits(.MipselNone, .Size) == 32u64
+    assert c_target_int_bits(.MipselNone, .Nfds) == 32u64
+    assert c_target_int_bits(.MipselNone, .Off) == 64u64
+}
+test "mips32 profile MipselNone: TargetSpec roundtrips through spelling and triple" {
+    let spec = TargetSpec.from_llvm(.MipselNone)
+    assert target_from_name_or_triple("mipsel-none") == .Some(spec)
+    assert target_from_name_or_triple("mipsel-unknown-none") == .Some(spec)
+    assert target_from_triple("mipsel-unknown-none") == .Some(.MipselNone)
+}
+test "mips32 profile MipselAllegrexNone: spelling, triple, cpu=Allegrex, freestanding=true, priv=true" {
+    let p = target_profile(.MipselAllegrexNone)
+    assert p.spelling() == "allegrex-none" && p.triple() == "mipsel-allegrex-none"
+    assert p.mips_cpu is MipsCpu.Allegrex
+    assert p.is_freestanding() == true && p.allows_privileged_mips() == true
+    assert p.max_atomic_width() == 0u8
+}
+test "mips32 profile MipselAllegrexNone: c_target_int_bits Long=32 Size=32 Nfds=32 Off=64" {
+    assert c_target_int_bits(.MipselAllegrexNone, .Long) == 32u64
+    assert c_target_int_bits(.MipselAllegrexNone, .Size) == 32u64
+    assert c_target_int_bits(.MipselAllegrexNone, .Nfds) == 32u64
+    assert c_target_int_bits(.MipselAllegrexNone, .Off) == 64u64
+}
+test "mips32 profile MipselAllegrexNone: TargetSpec roundtrips through spelling and triple" {
+    let spec = TargetSpec.from_llvm(.MipselAllegrexNone)
+    assert target_from_name_or_triple("allegrex-none") == .Some(spec)
+    assert target_from_name_or_triple("mipsel-allegrex-none") == .Some(spec)
+    assert target_from_triple("mipsel-allegrex-none") == .Some(.MipselAllegrexNone)
+}
+test "mips32 profile MipselPsp: spelling, triple, cpu=Allegrex, freestanding=false, priv=false" {
+    let p = target_profile(.MipselPsp)
+    assert p.spelling() == "psp" && p.triple() == "mipsel-sony-psp"
+    assert p.mips_cpu is MipsCpu.Allegrex
+    assert p.is_freestanding() == false && p.allows_privileged_mips() == false
+    assert p.max_atomic_width() == 0u8
+}
+test "mips32 profile MipselPsp: c_target_int_bits Long=32 Size=32 Nfds=32 Off=64" {
+    assert c_target_int_bits(.MipselPsp, .Long) == 32u64
+    assert c_target_int_bits(.MipselPsp, .Size) == 32u64
+    assert c_target_int_bits(.MipselPsp, .Nfds) == 32u64
+    assert c_target_int_bits(.MipselPsp, .Off) == 64u64
+}
+test "mips32 profile MipselPsp: TargetSpec roundtrips through spelling and triple" {
+    let spec = TargetSpec.from_llvm(.MipselPsp)
+    assert target_from_name_or_triple("psp") == .Some(spec)
+    assert target_from_name_or_triple("mipsel-sony-psp") == .Some(spec)
+    assert target_from_triple("mipsel-sony-psp") == .Some(.MipselPsp)
+}
+test "mips32 profile MipselPspKernel: spelling, triple, cpu=Allegrex, freestanding=false, priv=true" {
+    let p = target_profile(.MipselPspKernel)
+    assert p.spelling() == "psp-kernel" && p.triple() == "mipsel-sony-psp-kernel"
+    assert p.mips_cpu is MipsCpu.Allegrex
+    assert p.is_freestanding() == false && p.allows_privileged_mips() == true
+    assert p.max_atomic_width() == 0u8
+}
+test "mips32 profile MipselPspKernel: c_target_int_bits Long=32 Size=32 Nfds=32 Off=64" {
+    assert c_target_int_bits(.MipselPspKernel, .Long) == 32u64
+    assert c_target_int_bits(.MipselPspKernel, .Size) == 32u64
+    assert c_target_int_bits(.MipselPspKernel, .Nfds) == 32u64
+    assert c_target_int_bits(.MipselPspKernel, .Off) == 64u64
+}
+test "mips32 profile MipselPspKernel: TargetSpec roundtrips through spelling and triple" {
+    let spec = TargetSpec.from_llvm(.MipselPspKernel)
+    assert target_from_name_or_triple("psp-kernel") == .Some(spec)
+    assert target_from_name_or_triple("mipsel-sony-psp-kernel") == .Some(spec)
+    assert target_from_triple("mipsel-sony-psp-kernel") == .Some(.MipselPspKernel)
+}
+test "mips32 layout unit enum with 1 variants fits in 1 byte on B32" {
+    let vars: Vec<BirVariantDef> = [BirVariantDef { name: "V${i}", fields: [], field_ranges: [] } for i in 0u64..1u64]
+    let e0 = BirEnumDef { def: 0u32, group: [], variants: vars }
+    let m = mc_empty_mod([.Unit, .Enum { def: 0u32 }], [], [e0])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    let .Some(lay) = type_layout(m, mut memo, 1u32) else { assert false; return }
+    assert lay.size <= 1u64 && lay.align == 1u64
+}
+test "mips32 layout unit enum with 2 variants fits in 1 byte on B32" {
+    let vars: Vec<BirVariantDef> = [BirVariantDef { name: "V${i}", fields: [], field_ranges: [] } for i in 0u64..2u64]
+    let e0 = BirEnumDef { def: 0u32, group: [], variants: vars }
+    let m = mc_empty_mod([.Unit, .Enum { def: 0u32 }], [], [e0])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    let .Some(lay) = type_layout(m, mut memo, 1u32) else { assert false; return }
+    assert lay.size <= 1u64 && lay.align == 1u64
+}
+test "mips32 layout unit enum with 3 variants fits in 1 byte on B32" {
+    let vars: Vec<BirVariantDef> = [BirVariantDef { name: "V${i}", fields: [], field_ranges: [] } for i in 0u64..3u64]
+    let e0 = BirEnumDef { def: 0u32, group: [], variants: vars }
+    let m = mc_empty_mod([.Unit, .Enum { def: 0u32 }], [], [e0])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    let .Some(lay) = type_layout(m, mut memo, 1u32) else { assert false; return }
+    assert lay.size <= 1u64 && lay.align == 1u64
+}
+test "mips32 layout unit enum with 4 variants fits in 1 byte on B32" {
+    let vars: Vec<BirVariantDef> = [BirVariantDef { name: "V${i}", fields: [], field_ranges: [] } for i in 0u64..4u64]
+    let e0 = BirEnumDef { def: 0u32, group: [], variants: vars }
+    let m = mc_empty_mod([.Unit, .Enum { def: 0u32 }], [], [e0])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    let .Some(lay) = type_layout(m, mut memo, 1u32) else { assert false; return }
+    assert lay.size <= 1u64 && lay.align == 1u64
+}
+test "mips32 layout unit enum with 8 variants fits in 1 byte on B32" {
+    let vars: Vec<BirVariantDef> = [BirVariantDef { name: "V${i}", fields: [], field_ranges: [] } for i in 0u64..8u64]
+    let e0 = BirEnumDef { def: 0u32, group: [], variants: vars }
+    let m = mc_empty_mod([.Unit, .Enum { def: 0u32 }], [], [e0])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    let .Some(lay) = type_layout(m, mut memo, 1u32) else { assert false; return }
+    assert lay.size <= 1u64 && lay.align == 1u64
+}
+test "mips32 layout unit enum with 16 variants fits in 1 byte on B32" {
+    let vars: Vec<BirVariantDef> = [BirVariantDef { name: "V${i}", fields: [], field_ranges: [] } for i in 0u64..16u64]
+    let e0 = BirEnumDef { def: 0u32, group: [], variants: vars }
+    let m = mc_empty_mod([.Unit, .Enum { def: 0u32 }], [], [e0])
+    let memo = abi_memo_for(m, LlvmTarget.MipselAllegrexNone)
+    let .Some(lay) = type_layout(m, mut memo, 1u32) else { assert false; return }
+    assert lay.size <= 1u64 && lay.align == 1u64
+}

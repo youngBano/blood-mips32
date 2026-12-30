@@ -1,0 +1,550 @@
+/// Hardened unit tests for `compiler/emit/dev_mips32/` (~65 tests):
+/// - Exhaustive 129-op `mips32_dev_route` matrix (pinned against `BirOp` variant count)
+/// - Terminator & type route coverage
+/// - Post-inline `VerifiedModule.check_unit` positive & negative rejection tests
+/// - `Os.None` zero-PRX vs. `Os.PspUser` / `Os.PspKernel` PRX attribute ELF32 verification
+/// - `@align(N)` / `@section(".name")` / `@used` staging verification
+/// - Inline zero-`jal` volatile MMIO + `sync()` end-to-end ELF32 emission verification
+namespace blood.emit;
+
+priv fn dm_u16_le(b: Vec<u8>, off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn dm_u32_le(b: Vec<u8>, off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn dm_cstr_eq(b: Vec<u8>, off: u64, want: str) -> bool {
+    let n = want.len()
+    if off + n >= b.len() { return false }
+    for i in 0u64..n {
+        if b[off + i] != want.byte(i) { return false }
+    }
+    b[off + n] == 0u8
+}
+
+priv fn dm_elf_has_section(elf: Vec<u8>, want: str) -> bool {
+    let e_shoff = dm_u32_le(elf, 32u64).to_u64()
+    let e_shentsize = dm_u16_le(elf, 46u64).to_u64()
+    let e_shnum = dm_u16_le(elf, 48u64).to_u64()
+    let e_shstrndx = dm_u16_le(elf, 50u64).to_u64()
+    let shstr_off = dm_u32_le(elf, e_shoff + e_shstrndx * e_shentsize + 16u64).to_u64()
+    for i in 0u64..e_shnum {
+        let sh = e_shoff + i * e_shentsize
+        let name_off = dm_u32_le(elf, sh).to_u64()
+        if dm_cstr_eq(elf, shstr_off + name_off, want) { return true }
+    }
+    false
+}
+
+priv fn dm_elf_section_align(elf: Vec<u8>, want: str) -> u32 {
+    let e_shoff = dm_u32_le(elf, 32u64).to_u64()
+    let e_shentsize = dm_u16_le(elf, 46u64).to_u64()
+    let e_shnum = dm_u16_le(elf, 48u64).to_u64()
+    let e_shstrndx = dm_u16_le(elf, 50u64).to_u64()
+    let shstr_off = dm_u32_le(elf, e_shoff + e_shstrndx * e_shentsize + 16u64).to_u64()
+    for i in 0u64..e_shnum {
+        let sh = e_shoff + i * e_shentsize
+        let name_off = dm_u32_le(elf, sh).to_u64()
+        if dm_cstr_eq(elf, shstr_off + name_off, want) {
+            return dm_u32_le(elf, sh + 32u64)
+        }
+    }
+    0u32
+}
+
+priv fn dm_elf_section_bytes(elf: Vec<u8>, want: str) -> Vec<u8> {
+    let e_shoff = dm_u32_le(elf, 32u64).to_u64()
+    let e_shentsize = dm_u16_le(elf, 46u64).to_u64()
+    let e_shnum = dm_u16_le(elf, 48u64).to_u64()
+    let e_shstrndx = dm_u16_le(elf, 50u64).to_u64()
+    let shstr_off = dm_u32_le(elf, e_shoff + e_shstrndx * e_shentsize + 16u64).to_u64()
+    for i in 0u64..e_shnum {
+        let sh = e_shoff + i * e_shentsize
+        let name_off = dm_u32_le(elf, sh).to_u64()
+        if dm_cstr_eq(elf, shstr_off + name_off, want) {
+            let off = dm_u32_le(elf, sh + 16u64).to_u64()
+            let sz = dm_u32_le(elf, sh + 20u64).to_u64()
+            let out: Vec<u8> = []
+            for k in 0u64..sz { out.push(elf[off + k]) }
+            return out
+        }
+    }
+    []
+}
+
+priv fn dm_simple_mod_and_fn(insts: Vec<compiler.BirInst>, reg_types: Vec<u32>, ret_reg: u32, ret_ty: u32) -> (compiler.BirModule, compiler.BirFunction) {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Bool,
+    ]
+    let no_rc = compiler.RcFlags { borrowed: false, needs_zero: false }
+    let inst_owns: Vec<compiler.InstOwnership> = [
+        compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+        for _ in 0u64..insts.len()
+    ]
+    let f = compiler.BirFunction {
+        counted: .Some(compiler.FnOwnership {
+            regs: Vec.filled(reg_types.len(), no_rc),
+            slots: [],
+            blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: inst_owns }],
+        }),
+        def: 0u32,
+        always_inline: false,
+        budget: Option.None,
+        overflow: Option.None,
+        params: [],
+        return_type: ret_ty,
+        slots: [],
+        reg_types: reg_types.clone(),
+        blocks: [compiler.BirBlock {
+            id: 0u32,
+            label: "entry",
+            insts: insts.clone(),
+            term: compiler.BirTerminator.Return { value: ret_reg, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false,
+        fails: Option.None,
+        wired: [],
+        needs: [],
+        call_caps: [],
+        export_name: Option.Some("dm_test_fn"),
+    }
+    let m = compiler.BirModule {
+        entry: 0u32, uses_arena: false, uses_process: false,
+        structs: [], struct_order: [], enums: [], enum_order: [],
+        consts: [], const_order: [],
+        functions: [compiler.BirFunctionEntry { def: 0u32, function: f.clone() }],
+        services: [], names: [], runtime: [], strings: [],
+        refs: [compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 } }],
+        types, baked: [], bytes: std.buf.new<u8>(),
+    }
+    (m, f)
+}
+
+priv fn dm_inst(op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst {
+        origin: Option.None,
+        op: op.clone(),
+        body_start: 0u64,
+        body_len: 0u64,
+    }
+}
+
+// --- 1..25: Route classification tests ---
+
+test "dev_mips32 route: exhaustive 129 BirOp coverage matches dr_ops" {
+    let ops = dr_ops()
+    assert ops.len() == 129u64
+    let n_sup: u64 = 0u64
+    let n_host: u64 = 0u64
+    let n_pend: u64 = 0u64
+    for op in ops {
+        match mips32_dev_route(op) {
+            .Supported => n_sup += 1u64
+            .UnsupportedHostOnly => n_host += 1u64
+            .PendingSprintB => n_pend += 1u64
+        }
+    }
+    assert n_sup + n_host + n_pend == 129u64
+    assert n_sup >= 60u64 && n_host >= 15u64 && n_pend >= 20u64
+}
+
+test "dev_mips32 route: Const is Supported" { assert mips32_dev_route(.Const { dst: 0, value: .Unit }) == .Supported }
+test "dev_mips32 route: LoadConstDef is Supported" { assert mips32_dev_route(.LoadConstDef { dst: 0, def_hash: 0 }) == .Supported }
+test "dev_mips32 route: Copy is Supported" { assert mips32_dev_route(.Copy { dst: 0, src: 0 }) == .Supported }
+test "dev_mips32 route: Unary is Supported" { assert mips32_dev_route(.Unary { dst: 0, ty: 1, op: .BoolNot, src: 0 }) == .Supported }
+test "dev_mips32 route: Binary is Supported" { assert mips32_dev_route(.Binary { dst: 0, operand_ty: 1, op: .IntAddWrap, lhs: 0, rhs: 0 }) == .Supported }
+test "dev_mips32 route: Cast is Supported" { assert mips32_dev_route(.Cast { dst: 0, src_ty: 1, dst_ty: 2, kind: .Bitcast, src: 0 }) == .Supported }
+test "dev_mips32 route: MathUnary is Supported" { assert mips32_dev_route(.MathUnary { dst: 0, scalar: .F32, op: .Sqrt, src: 0 }) == .Supported }
+test "dev_mips32 route: BlackBox is Supported" { assert mips32_dev_route(.BlackBox { dst: 0, ty: 1, src: 0 }) == .Supported }
+test "dev_mips32 route: VolatileLoad is Supported" { assert mips32_dev_route(.VolatileLoad { dst: 0, addr: 0, width: .U32 }) == .Supported }
+test "dev_mips32 route: VolatileStore is Supported" { assert mips32_dev_route(.VolatileStore { addr: 0, val: 0, width: .U32 }) == .Supported }
+test "dev_mips32 route: AtomicFence is Supported" { assert mips32_dev_route(.AtomicFence { order: 0u32 }) == .Supported }
+test "dev_mips32 route: MipsArch CacheOp is Supported" { assert mips32_dev_route(.MipsArch { dst: .None, kind: .CacheOp, args: [0], imm0: 0x1A, imm1: 0 }) == .Supported }
+test "dev_mips32 route: MipsArch Mfc0 is Supported" { assert mips32_dev_route(.MipsArch { dst: .Some(0), kind: .Mfc0, args: [], imm0: 9, imm1: 0 }) == .Supported }
+test "dev_mips32 route: MipsArch Mfic is Supported" { assert mips32_dev_route(.MipsArch { dst: .Some(0), kind: .Mfic, args: [], imm0: 0, imm1: 0 }) == .Supported }
+test "dev_mips32 route: StrConst is Supported" { assert mips32_dev_route(.StrConst { dst: 0, value: "hi" }) == .Supported }
+test "dev_mips32 route: LoadLe is Supported" { assert mips32_dev_route(.LoadLe { dst: 0, is_u64: false, src: 0, index: 0, bounds: .Proved }) == .Supported }
+test "dev_mips32 route: StoreLe is Supported" { assert mips32_dev_route(.StoreLe { place: dr_place(), width: .U32, value: 0, index: 0, bounds: .Proved }) == .Supported }
+test "dev_mips32 route: MakeStruct is Supported" { assert mips32_dev_route(.MakeStruct { dst: 0, struct_hash: 0, fields: [] }) == .Supported }
+test "dev_mips32 route: MakeEnum is Supported" { assert mips32_dev_route(.MakeEnum { dst: 0, enum_hash: 0, variant_idx: 0, fields: [] }) == .Supported }
+test "dev_mips32 route: LaneSplat is UnsupportedHostOnly" { assert mips32_dev_route(.LaneSplat { dst: 0, ty: 1, src: 0 }) == .UnsupportedHostOnly }
+test "dev_mips32 route: CryptoSha256Blocks is UnsupportedHostOnly" {
+    let ops = dr_ops()
+    let found = false
+    for op in ops { if op is .CryptoSha256Blocks { .. } { assert mips32_dev_route(op) == .UnsupportedHostOnly; found = true } }
+    assert found
+}
+test "dev_mips32 route: Crc32Ieee is UnsupportedHostOnly" {
+    let ops = dr_ops()
+    let found = false
+    for op in ops { if op is .Crc32Ieee { .. } { assert mips32_dev_route(op) == .UnsupportedHostOnly; found = true } }
+    assert found
+}
+test "dev_mips32 route: HostIo is UnsupportedHostOnly" { assert mips32_dev_route(.HostIo { dst: 0, op: .FsStat, args: [], io_err_variant: 0, malformed_variant: .None }) == .UnsupportedHostOnly }
+test "dev_mips32 route: BufGrowU8 is PendingSprintB" { assert mips32_dev_route(.BufGrowU8 { place: dr_place(), used: 0, new_cap: 0, bounds: .Proved }) == .PendingSprintB }
+test "dev_mips32 route: BufTruncate is PendingSprintB" { assert mips32_dev_route(.BufTruncate { place: dr_place(), len: 0 }) == .PendingSprintB }
+
+// --- 26..35: Terminator, Type, and Dead-SIMD route tests ---
+
+test "dev_mips32 term: Jump is Supported" { assert mips32_dev_terminator(.Jump { target: 0 }) == .Supported }
+test "dev_mips32 term: Branch is Supported" { assert mips32_dev_terminator(.Branch { cond: 0, then_bb: 0, else_bb: 0, weights: .None }) == .Supported }
+test "dev_mips32 term: Switch is Supported" { assert mips32_dev_terminator(.Switch { discr: 0, discr_ty: .I32, cases: [], default_bb: 0 }) == .Supported }
+test "dev_mips32 term: Return is Supported" { assert mips32_dev_terminator(.Return { value: 0, origin: .None }) == .Supported }
+test "dev_mips32 term: Trap is Supported" { assert mips32_dev_terminator(.Trap { kind: .AssertionFailed, origin: .None }) == .Supported }
+test "dev_mips32 term: Interrupt is PendingSprintB" { assert mips32_dev_terminator(.Interrupt { origin: .None }) == .PendingSprintB }
+test "dev_mips32 type: Scalar/Struct/Enum/Slice/Str are Supported" {
+    assert mips32_dev_type_route(.Unit) == .Supported
+    assert mips32_dev_type_route(.Bool) == .Supported
+    assert mips32_dev_type_route(.Scalar { scalar: .I32 }) == .Supported
+    assert mips32_dev_type_route(.Struct { def: 0 }) == .Supported
+    assert mips32_dev_type_route(.Enum { def: 0 }) == .Supported
+    assert mips32_dev_type_route(.Slice { elem: 0 }) == .Supported
+    assert mips32_dev_type_route(.Str) == .Supported
+}
+test "dev_mips32 type: Simd is UnsupportedHostOnly" { assert mips32_dev_type_route(.Simd { lane: .U8, width: 16 }) == .UnsupportedHostOnly }
+test "dev_mips32 type: Closure and RuntimeCell are PendingSprintB" {
+    assert mips32_dev_type_route(.Closure { ret: 0, params: [], forwards_fails: false }) == .PendingSprintB
+    assert mips32_dev_type_route(.RuntimeCell { kind: .Shared, elem: 0 }) == .PendingSprintB
+}
+test "dev_mips32 dead_simd detects LaneSplat and ignores pure scalar fns" {
+    let (_, f_ok) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 7 } })], [1u32], 0u32, 1u32)
+    assert !mips32_dev_is_dead_simd(f_ok)
+    assert mips32_dev_route_gap(f_ok) is .None
+    let (_, f_simd) = dm_simple_mod_and_fn([dm_inst(.LaneSplat { dst: 0, ty: 1, src: 0 })], [1u32], 0u32, 1u32)
+    assert mips32_dev_is_dead_simd(f_simd)
+    assert mips32_dev_route_gap(f_simd) is .Some(_)
+}
+
+// --- 36..48: Privilege flags, PRX policy, and @section/@align staging ---
+
+test "dev_mips32 prx policy: MipselNone never emits PRX" {
+    let p = compiler.target_profile(.MipselNone)
+    assert !mips32_should_emit_prx(p, false) && !mips32_should_emit_prx(p, true)
+}
+
+test "dev_mips32 prx policy: MipselAllegrexNone never emits PRX" {
+    let p = compiler.target_profile(.MipselAllegrexNone)
+    assert !mips32_should_emit_prx(p, false) && !mips32_should_emit_prx(p, true)
+}
+
+test "dev_mips32 prx policy: MipselPsp emits PRX unless test harness" {
+    let p = compiler.target_profile(.MipselPsp)
+    assert mips32_should_emit_prx(p, false) && !mips32_should_emit_prx(p, true)
+}
+
+test "dev_mips32 prx policy: MipselPspKernel emits PRX unless test harness" {
+    let p = compiler.target_profile(.MipselPspKernel)
+    assert mips32_should_emit_prx(p, false) && !mips32_should_emit_prx(p, true)
+}
+
+test "dev_mips32 priv flags: MipselNone allows priv, no irq_atomics (has ll/sc)" {
+    let (priv_ok, irq_atomics) = mips32_privileged_flags(compiler.target_profile(.MipselNone))
+    assert priv_ok && !irq_atomics
+}
+
+test "dev_mips32 priv flags: MipselAllegrexNone allows priv + irq_atomics" {
+    let (priv_ok, irq_atomics) = mips32_privileged_flags(compiler.target_profile(.MipselAllegrexNone))
+    assert priv_ok && irq_atomics
+}
+
+test "dev_mips32 priv flags: MipselPsp forbids priv and irq_atomics" {
+    let (priv_ok, irq_atomics) = mips32_privileged_flags(compiler.target_profile(.MipselPsp))
+    assert !priv_ok && !irq_atomics
+}
+
+test "dev_mips32 priv flags: MipselPspKernel allows priv + irq_atomics" {
+    let (priv_ok, irq_atomics) = mips32_privileged_flags(compiler.target_profile(.MipselPspKernel))
+    assert priv_ok && irq_atomics
+}
+
+test "dev_mips32 stage_const_section defaults empty section to .rodata and align 0 to 4" {
+    let (sec, sym) = mips32_stage_const_section("C0", "", 0u32, [1u8, 2u8, 3u8, 4u8], false)
+    assert sec.name == ".rodata" && sec.sh_addralign == 4u32 && sym.size == 4u32 && !sym.is_global
+}
+
+test "dev_mips32 stage_const_section preserves .dma_buf align 64 and global flag" {
+    let (sec, sym) = mips32_stage_const_section("DMA_BUF", ".dma_buf", 64u32, [0u8, 0u8, 0u8, 0u8], true)
+    assert sec.name == ".dma_buf" && sec.sh_addralign == 64u32 && sym.section_name == ".dma_buf" && sym.is_global
+}
+
+test "dev_mips32 stage_const_section preserves align 16, 256, 4096" {
+    for al in [16u32, 256u32, 4096u32] {
+        let (sec, _) = mips32_stage_const_section("A", ".aligned", al, [0xAAu8], true)
+        assert sec.sh_addralign == al
+    }
+}
+
+test "dev_mips32 route_gap reports PendingSprintB op name" {
+    let (_, f) = dm_simple_mod_and_fn([dm_inst(.BufGrowU8 { place: dr_place(), used: 0, new_cap: 0, bounds: .Proved })], [1u32], 0u32, 0u32)
+    let g = mips32_dev_route_gap(f) ?? ""
+    assert g.contains("PendingSprintB") || g.contains("Sprint B")
+}
+
+test "dev_mips32 route_gap reports Interrupt terminator" {
+    let f = compiler.BirFunction {
+        def: 0u32, always_inline: false, budget: .None, overflow: .None, params: [], return_type: 0u32, slots: [], reg_types: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "entry", insts: [], term: .Interrupt { origin: .None }, loop_origin: .None }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    assert mips32_dev_route_gap(f) is .Some(_)
+}
+
+// --- 49..65: End-to-end verify_bir, Os.None vs PRX ELF32, @align/.dma_buf, and zero-jal MMIO ---
+
+test "dev_mips32 verify_bir accepts valid scalar constant function" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 42 } })], [1u32], 0u32, 1u32)
+    mips32_verify_post_inline(m, f, "valid_const")?
+}
+
+test "dev_mips32 verify_bir rejects out-of-range return register" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 42 } })], [1u32], 99u32, 1u32)
+    let rejected = try {
+        mips32_verify_post_inline(m, f, "bad_ret_reg")?
+        false
+    } catch {
+        EmitFault.BodyGap { reason, .. } => reason.contains("verify_bir")
+        _ => false
+    }
+    assert rejected
+}
+
+test "dev_mips32 verify_bir rejects out-of-range dst register in Const" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 50, value: .Scalar { scalar: .I32, bits: 1 } })], [1u32], 0u32, 1u32)
+    let rejected = try {
+        mips32_verify_post_inline(m, f, "bad_dst_reg")?
+        false
+    } catch {
+        EmitFault.BodyGap { reason, .. } => reason.contains("verify_bir")
+        _ => false
+    }
+    assert rejected
+}
+
+test "dev_mips32 verify_bir rejects return type mismatch (Unit fn returning i32 reg)" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 1 } })], [1u32], 0u32, 0u32)
+    let rejected = try {
+        mips32_verify_post_inline(m, f, "bad_ret_ty")?
+        false
+    } catch {
+        EmitFault.BodyGap { reason, .. } => reason.contains("verify_bir")
+        _ => false
+    }
+    assert rejected
+}
+
+test "dev_mips32 emit: allegrex-none (Os.None) emits valid ELF32 with ZERO PRX sections" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 42 } })], [1u32], 0u32, 1u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f, "bare_fn", true, [], [], [], false, [])?
+    assert elf[0] == 0x7Fu8 && elf[1] == 0x45u8 && elf[2] == 0x4Cu8 && elf[3] == 0x46u8
+    assert dm_u16_le(elf, 18u64) == 8u16
+    assert dm_u32_le(elf, 36u64) == 0x1000_1001u32
+    assert !dm_elf_has_section(elf, ".rodata.sceModuleInfo")
+    assert !dm_elf_has_section(elf, ".lib.ent")
+    assert !dm_elf_has_section(elf, ".lib.stub")
+}
+
+test "dev_mips32 emit: mipsel-none (Os.None) emits Generic MIPS32r2 e_flags 0x70001001 with ZERO PRX" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 7 } })], [1u32], 0u32, 1u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselNone), m, f, "gen_fn", true, [], [], [], false, [])?
+    assert dm_u32_le(elf, 36u64) == 0x7000_1001u32
+    assert !dm_elf_has_section(elf, ".rodata.sceModuleInfo")
+}
+
+test "dev_mips32 emit: psp (Os.PspUser) emits PRX .rodata.sceModuleInfo with mod_attribute 0x0000" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 0 } })], [1u32], 0u32, 1u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselPsp), m, f, "user_fn", true, [], [], [], false, [])?
+    assert dm_elf_has_section(elf, ".rodata.sceModuleInfo")
+    assert dm_elf_has_section(elf, ".lib.ent")
+    let mod_info = dm_elf_section_bytes(elf, ".rodata.sceModuleInfo")
+    assert mod_info.len() == 52u64
+    assert dm_u16_le(mod_info, 0u64) == 0x0000u16
+}
+
+test "dev_mips32 emit: psp-kernel (Os.PspKernel) emits PRX .rodata.sceModuleInfo with mod_attribute 0x1000" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 0 } })], [1u32], 0u32, 1u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselPspKernel), m, f, "kern_fn", true, [], [], [], false, [])?
+    assert dm_elf_has_section(elf, ".rodata.sceModuleInfo")
+    let mod_info = dm_elf_section_bytes(elf, ".rodata.sceModuleInfo")
+    assert mod_info.len() == 52u64
+    assert dm_u16_le(mod_info, 0u64) == 0x1000u16
+}
+
+test "dev_mips32 emit: psp with test_harness=true suppresses PRX sections" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 0 } })], [1u32], 0u32, 1u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselPsp), m, f, "blood_test_main", true, [], [], [], true, [])?
+    assert !dm_elf_has_section(elf, ".rodata.sceModuleInfo")
+}
+
+test "dev_mips32 emit: @align(64) @section(.dma_buf) appears in ELF32 with sh_addralign == 64" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 1 } })], [1u32], 0u32, 1u32)
+    let (sec, sym) = mips32_stage_const_section("DMA_RING", ".dma_buf", 64u32, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8], true)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f, "dma_fn", true, [sec], [sym], [], false, [])?
+    assert dm_elf_has_section(elf, ".dma_buf")
+    assert dm_elf_section_align(elf, ".dma_buf") == 64u32
+    let data = dm_elf_section_bytes(elf, ".dma_buf")
+    assert data.len() == 4u64 && data[0] == 0xDEu8 && data[3] == 0xEFu8
+}
+
+test "dev_mips32 emit: inline volatile store + load + sync emits ZERO jal and exact sync word 0x0000000F" {
+    let insts: Vec<compiler.BirInst> = [
+        dm_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0xBD40_0100u64 } }),
+        dm_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 0xCAFE_BABEu64 } }),
+        dm_inst(.VolatileStore { addr: 0, val: 1, width: .U32 }),
+        dm_inst(.AtomicFence { order: 1u32 }),
+        dm_inst(.VolatileLoad { dst: 2, addr: 0, width: .U32 }),
+    ]
+    let (m, f) = dm_simple_mod_and_fn(insts, [3u32, 2u32, 2u32], 2u32, 2u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f, "mmio_inline", true, [], [], [], false, [])?
+    let text = dm_elf_section_bytes(elf, ".text")
+    assert text.len() >= 16u64 && (text.len() % 4u64) == 0u64
+    let n_jal: u64 = 0u64
+    let n_sync: u64 = 0u64
+    let n_sw: u64 = 0u64
+    let n_lw: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let w = dm_u32_le(text, i)
+        let op = (w >> 26u32) & 0x3Fu32
+        if op == 3u32 { n_jal += 1u64 }
+        if w == 0x0000_000Fu32 { n_sync += 1u64 }
+        if op == 0x2Bu32 { n_sw += 1u64 }
+        if op == 0x23u32 { n_lw += 1u64 }
+        i += 4u64
+    }
+    assert n_jal == 0u64
+    assert n_sync >= 1u64
+    assert n_sw >= 1u64
+    assert n_lw >= 1u64
+}
+
+test "dev_mips32 emit: anti-DSE two consecutive volatile stores keep both sw instructions" {
+    let insts: Vec<compiler.BirInst> = [
+        dm_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0xBD40_0104u64 } }),
+        dm_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 1u64 } }),
+        dm_inst(.Const { dst: 2, value: .Scalar { scalar: .U32, bits: 2u64 } }),
+        dm_inst(.VolatileStore { addr: 0, val: 1, width: .U32 }),
+        dm_inst(.VolatileStore { addr: 0, val: 2, width: .U32 }),
+        dm_inst(.Const { dst: 3, value: .Unit }),
+    ]
+    let (m, f) = dm_simple_mod_and_fn(insts, [3u32, 2u32, 2u32, 0u32], 3u32, 0u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f, "anti_dse", true, [], [], [], false, [])?
+    let text = dm_elf_section_bytes(elf, ".text")
+    let n_sw: u64 = 0u64
+    let n_jal: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let w = dm_u32_le(text, i)
+        let op = (w >> 26u32) & 0x3Fu32
+        if op == 3u32 { n_jal += 1u64 }
+        if op == 0x2Bu32 { n_sw += 1u64 }
+        i += 4u64
+    }
+    assert n_jal == 0u64 && n_sw >= 2u64
+}
+
+test "dev_mips32 emit: anti-CSE two consecutive volatile loads keep both lw instructions" {
+    let insts: Vec<compiler.BirInst> = [
+        dm_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0xBD40_0108u64 } }),
+        dm_inst(.VolatileLoad { dst: 1, addr: 0, width: .U32 }),
+        dm_inst(.VolatileLoad { dst: 2, addr: 0, width: .U32 }),
+        dm_inst(.Binary { dst: 3, operand_ty: 2, op: .IntAddWrap, lhs: 1, rhs: 2 }),
+    ]
+    let (m, f) = dm_simple_mod_and_fn(insts, [3u32, 2u32, 2u32, 2u32], 3u32, 2u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f, "anti_cse", true, [], [], [], false, [])?
+    let text = dm_elf_section_bytes(elf, ".text")
+    let n_lw: u64 = 0u64
+    let n_jal: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let w = dm_u32_le(text, i)
+        let op = (w >> 26u32) & 0x3Fu32
+        if op == 3u32 { n_jal += 1u64 }
+        if op == 0x23u32 { n_lw += 1u64 }
+        i += 4u64
+    }
+    assert n_jal == 0u64 && n_lw >= 2u64
+}
+
+test "dev_mips32 emit: verify_bir=true fails before lowering on malformed function" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 1 } })], [1u32], 77u32, 1u32)
+    let failed = try {
+        let _ = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f, "bad_fn", true, [], [], [], false, [])?
+        false
+    } catch {
+        EmitFault.BodyGap { .. } => true
+        _ => false
+    }
+    assert failed
+}
+
+test "dev_mips32 emit: privileged mfc0 succeeds on allegrex-none and fails on psp user" {
+    let insts: Vec<compiler.BirInst> = [
+        dm_inst(.MipsArch { dst: .Some(0), kind: .Mfc0, args: [], imm0: 9u8, imm1: 0u8 }),
+    ]
+    let (m, f) = dm_simple_mod_and_fn(insts, [2u32], 0u32, 2u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f.clone(), "mfc0_ok", true, [], [], [], false, [])?
+    assert elf.len() > 64u64
+    let user_rejected = try {
+        let _ = mips32_dev_emit_single_fn(compiler.target_profile(.MipselPsp), m, f, "mfc0_user", true, [], [], [], false, [])?
+        false
+    } catch {
+        EmitFault.BodyGap { .. } => true
+        _ => false
+    }
+    assert user_rejected
+}
+
+test "dev_mips32 emit: privileged mfic succeeds on psp-kernel and fails on psp user" {
+    let insts: Vec<compiler.BirInst> = [
+        dm_inst(.MipsArch { dst: .Some(0), kind: .Mfic, args: [], imm0: 0u8, imm1: 0u8 }),
+    ]
+    let (m, f) = dm_simple_mod_and_fn(insts, [2u32], 0u32, 2u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselPspKernel), m, f.clone(), "mfic_kern", true, [], [], [], false, [])?
+    assert elf.len() > 64u64
+    let user_rejected = try {
+        let _ = mips32_dev_emit_single_fn(compiler.target_profile(.MipselPsp), m, f, "mfic_user", true, [], [], [], false, [])?
+        false
+    } catch {
+        EmitFault.BodyGap { .. } => true
+        _ => false
+    }
+    assert user_rejected
+}
+
+test "dev_mips32 emit: cache_op emits 0x2F opcode word in .text on allegrex-none" {
+    let insts: Vec<compiler.BirInst> = [
+        dm_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x8800_0000u64 } }),
+        dm_inst(.MipsArch { dst: .None, kind: .CacheOp, args: [0], imm0: 0x1Au8, imm1: 0u8 }),
+        dm_inst(.Const { dst: 1, value: .Unit }),
+    ]
+    let (m, f) = dm_simple_mod_and_fn(insts, [2u32, 0u32], 1u32, 0u32)
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselAllegrexNone), m, f, "cache_fn", true, [], [], [], false, [])?
+    let text = dm_elf_section_bytes(elf, ".text")
+    let saw_cache = false
+    let i: u64 = 0u64
+    while i < text.len() {
+        let w = dm_u32_le(text, i)
+        if ((w >> 26u32) & 0x3Fu32) == 0x2Fu32 { saw_cache = true }
+        i += 4u64
+    }
+    assert saw_cache
+}
+
+test "dev_mips32 emit: psp import stub emits .lib.stub, .rodata.sceNid, and .sceStub.text" {
+    let (m, f) = dm_simple_mod_and_fn([dm_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 0 } })], [1u32], 0u32, 1u32)
+    let imp = compiler.PspImportStub { lib: "ThreadManForUser", nid: 0xCEADEB47u32, symbol: "sceKernelDelayThread", argc: 1u8 }
+    let elf = mips32_dev_emit_single_fn(compiler.target_profile(.MipselPsp), m, f, "imp_fn", true, [], [], [], false, [imp])?
+    assert dm_elf_has_section(elf, ".lib.stub")
+    assert dm_elf_has_section(elf, ".rodata.sceNid.ThreadManForUser")
+    assert dm_elf_has_section(elf, ".sceStub.text.ThreadManForUser")
+}

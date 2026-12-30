@@ -1,0 +1,1130 @@
+/// Hardened MIPS32 / Allegrex ISA encoder tests (~110 distinct tests).
+/// Uses an independent bitfield decoder `mips32_decode(word)` (never reusing `mips32.blood`
+/// shift helpers) to verify every opcode, register field, immediate, shift, COP1, Allegrex
+/// extension, cache, sync, hazard barrier, CP0, mfic/mtic, and cfc1/ctc1 encoding.
+/// Strictly OS-agnostic (zero PSP references, zero F13 references).
+namespace compiler;
+
+priv struct MipsDecoded {
+    word: u32,
+    op: u32,
+    rs: u32,
+    rt: u32,
+    rd: u32,
+    sa: u32,
+    funct: u32,
+    imm_u16: u32,
+    imm_i16: i16,
+    target26: u32,
+    fmt: u32,
+    ft: u32,
+    fs: u32,
+    fd: u32,
+    sel: u32,
+}
+
+/// Independent bitfield decoder for 32-bit MIPS instruction words.
+priv fn mips32_decode(word: u32) -> MipsDecoded {
+    let imm_u = word & 65535u32
+    let imm_s: i16 = if imm_u >= 32768u32 { (imm_u.to_i32() - 65536i32).to_i16() } else { imm_u.to_i16() }
+    MipsDecoded {
+        word,
+        op: (word / 67108864u32) & 63u32,
+        rs: (word / 2097152u32) & 31u32,
+        rt: (word / 65536u32) & 31u32,
+        rd: (word / 2048u32) & 31u32,
+        sa: (word / 64u32) & 31u32,
+        funct: word & 63u32,
+        imm_u16: imm_u,
+        imm_i16: imm_s,
+        target26: word & 67108863u32,
+        fmt: (word / 2097152u32) & 31u32,
+        ft: (word / 65536u32) & 31u32,
+        fs: (word / 2048u32) & 31u32,
+        fd: (word / 64u32) & 31u32,
+        sel: word & 7u32,
+    }
+}
+
+priv fn isa_word_at(img: ObjImage, idx: u64) -> u32 {
+    let o = idx * 4u64
+    img.text[o].to_u32()
+        | (img.text[o + 1u64].to_u32() << 8u32)
+        | (img.text[o + 2u64].to_u32() << 16u32)
+        | (img.text[o + 3u64].to_u32() << 24u32)
+}
+
+priv fn isa_one(a: Mips32Asm) -> MipsDecoded fails { ObjError } {
+    let mut_a = a.clone()
+    let img = mips32_finish(mut mut_a)?
+    assert img.text.len() >= 4u64
+    mips32_decode(isa_word_at(img, 0u64))
+}
+
+priv const ALL_GPRS: [MipsReg; 32] = [
+    .Zero, .At, .V0, .V1, .A0, .A1, .A2, .A3,
+    .T0, .T1, .T2, .T3, .T4, .T5, .T6, .T7,
+    .S0, .S1, .S2, .S3, .S4, .S5, .S6, .S7,
+    .T8, .T9, .K0, .K1, .Gp, .Sp, .Fp, .Ra,
+]
+
+priv const EVEN_FPRS: [MipsFpr; 16] = [
+    .F0, .F2, .F4, .F6, .F8, .F10, .F12, .F14,
+    .F16, .F18, .F20, .F22, .F24, .F26, .F28, .F30,
+]
+
+// --- 1..15: Register codes, O32 ABI tables, NOP, BREAK, SYNC ---
+
+test "isa: all 32 GPR codes 0..31 match architectural register numbers" {
+    for i in 0u64..32u64 { assert ALL_GPRS[i].code() == i.to_u32() }
+}
+test "isa: even FPR codes 0..30 match architectural COP1 numbers" {
+    for i in 0u64..16u64 { assert EVEN_FPRS[i].code() == (i * 2u64).to_u32() }
+}
+test "isa: O32 constants home=16 align=8 arg_gprs=4 arg_fprs=2" {
+    assert MIPS_O32_ARG_HOME_BYTES == 16u64 && MIPS_O32_STACK_ALIGN == 8u64
+    assert MIPS_O32_ARG_GPRS.len() == 4u64 && MIPS_O32_ARG_FPRS.len() == 2u64
+    assert MIPS_O32_CALLEE_SAVED_GPRS.len() == 10u64 && MIPS_O32_CALLEE_SAVED_FPRS.len() == 6u64
+}
+test "isa: nop encodes exact 0x00000000" {
+    let a = mips32_new(); mips_nop(mut a); let d = isa_one(a)?
+    assert d.word == 0u32 && d.op == 0u32 && d.funct == 0u32
+}
+test "isa: break encodes SPECIAL 0x0D (0x0000000D)" {
+    let a = mips32_new(); mips_break(mut a); let d = isa_one(a)?
+    assert d.word == 0x0000_000Du32 && d.op == 0u32 && d.funct == 0x0Du32
+}
+test "isa: sync encodes SPECIAL 0x0F (0x0000000F)" {
+    let a = mips32_new(); mips_sync(mut a); let d = isa_one(a)?
+    assert d.word == 0x0000_000Fu32 && d.op == 0u32 && d.funct == 0x0Fu32
+}
+test "isa: hazard_barrier on Generic emits single ehb (0x000000C0)" {
+    let a = mips32_new_for(MIPS_FEATURES_GENERIC); mips_hazard_barrier(mut a)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 4u64 && isa_word_at(img, 0u64) == 0x0000_00C0u32
+}
+test "isa: hazard_barrier on Allegrex emits two nops (0x00000000, 0x00000000)" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX); mips_hazard_barrier(mut a)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64 && isa_word_at(img, 0u64) == 0u32 && isa_word_at(img, 1u64) == 0u32
+}
+test "isa: hazard_barrier on AllegrexMe emits two nops" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX_ME); mips_hazard_barrier(mut a)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64 && isa_word_at(img, 0u64) == 0u32 && isa_word_at(img, 1u64) == 0u32
+}
+test "isa: eret encodes COP0 CO 0x18 (0x42000018)" {
+    let a = mips32_new(); mips_eret(mut a); let d = isa_one(a)?
+    assert d.word == 0x4200_0018u32 && d.op == 0x10u32 && d.rs == 0x10u32 && d.funct == 0x18u32
+}
+test "isa: addu across all 32 GPRs" {
+    for i in 0u64..32u64 {
+        let a = mips32_new()
+        let rd = ALL_GPRS[i]; let rs = ALL_GPRS[(i + 7u64) & 31u64]; let rt = ALL_GPRS[(i + 19u64) & 31u64]
+        mips_addu(mut a, rd, rs, rt); let d = isa_one(a)?
+        assert d.op == 0u32 && d.funct == 0x21u32 && d.rd == rd.code() && d.rs == rs.code() && d.rt == rt.code() && d.sa == 0u32
+    }
+}
+test "isa: subu across all 32 GPRs" {
+    for i in 0u64..32u64 {
+        let a = mips32_new()
+        let rd = ALL_GPRS[i]; let rs = ALL_GPRS[(i + 3u64) & 31u64]; let rt = ALL_GPRS[(i + 11u64) & 31u64]
+        mips_subu(mut a, rd, rs, rt); let d = isa_one(a)?
+        assert d.op == 0u32 && d.funct == 0x23u32 && d.rd == rd.code() && d.rs == rs.code() && d.rt == rt.code()
+    }
+}
+test "isa: and/or/xor/nor bitfields" {
+    let a = mips32_new()
+    mips_and(mut a, .T0, .A0, .A1)
+    mips_or(mut a, .T1, .A1, .A2)
+    mips_xor(mut a, .T2, .A2, .A3)
+    mips_nor(mut a, .T3, .S0, .S1)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64))
+    let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0u32 && d0.funct == 0x24u32 && d0.rd == 8u32 && d0.rs == 4u32 && d0.rt == 5u32
+    assert d1.op == 0u32 && d1.funct == 0x25u32 && d1.rd == 9u32 && d1.rs == 5u32 && d1.rt == 6u32
+    assert d2.op == 0u32 && d2.funct == 0x26u32 && d2.rd == 10u32 && d2.rs == 6u32 && d2.rt == 7u32
+    assert d3.op == 0u32 && d3.funct == 0x27u32 && d3.rd == 11u32 && d3.rs == 16u32 && d3.rt == 17u32
+}
+test "isa: slt and sltu bitfields" {
+    let a = mips32_new()
+    mips_slt(mut a, .V0, .A0, .A1)
+    mips_sltu(mut a, .V1, .A2, .A3)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0u32 && d0.funct == 0x2Au32 && d0.rd == 2u32 && d0.rs == 4u32 && d0.rt == 5u32
+    assert d1.op == 0u32 && d1.funct == 0x2Bu32 && d1.rd == 3u32 && d1.rs == 6u32 && d1.rt == 7u32
+}
+test "isa: move rd, rs encodes addu rd, rs, $zero" {
+    let a = mips32_new(); mips_move(mut a, .Fp, .Sp); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 0x21u32 && d.rd == 30u32 && d.rs == 29u32 && d.rt == 0u32
+}
+
+// --- 16..35: Immediates (edge values -32768, -1, 0, 1, 32767, 0xFFFF) & Shifts (0..31) ---
+
+test "isa: addiu edge immediates -32768, -1, 0, 1, 32767" {
+    for imm in [-32768i16, -1i16, 0i16, 1i16, 32767i16] {
+        let a = mips32_new(); mips_addiu(mut a, .Sp, .Sp, imm); let d = isa_one(a)?
+        assert d.op == 0x09u32 && d.rs == 29u32 && d.rt == 29u32 && d.imm_i16 == imm
+    }
+}
+test "isa: slti edge immediates" {
+    for imm in [-32768i16, -1i16, 0i16, 1i16, 32767i16] {
+        let a = mips32_new(); mips_slti(mut a, .T0, .A0, imm); let d = isa_one(a)?
+        assert d.op == 0x0Au32 && d.rs == 4u32 && d.rt == 8u32 && d.imm_i16 == imm
+    }
+}
+test "isa: sltiu edge immediates" {
+    for imm in [-32768i16, -1i16, 0i16, 1i16, 32767i16] {
+        let a = mips32_new(); mips_sltiu(mut a, .T1, .A1, imm); let d = isa_one(a)?
+        assert d.op == 0x0Bu32 && d.rs == 5u32 && d.rt == 9u32 && d.imm_i16 == imm
+    }
+}
+test "isa: andi edge immediates 0, 1, 0x7FFF, 0x8000, 0xFFFF" {
+    for imm in [0u16, 1u16, 0x7FFFu16, 0x8000u16, 0xFFFFu16] {
+        let a = mips32_new(); mips_andi(mut a, .T2, .A2, imm); let d = isa_one(a)?
+        assert d.op == 0x0Cu32 && d.rs == 6u32 && d.rt == 10u32 && d.imm_u16 == imm.to_u32()
+    }
+}
+test "isa: ori edge immediates 0, 1, 0x7FFF, 0x8000, 0xFFFF" {
+    for imm in [0u16, 1u16, 0x7FFFu16, 0x8000u16, 0xFFFFu16] {
+        let a = mips32_new(); mips_ori(mut a, .T3, .A3, imm); let d = isa_one(a)?
+        assert d.op == 0x0Du32 && d.rs == 7u32 && d.rt == 11u32 && d.imm_u16 == imm.to_u32()
+    }
+}
+test "isa: xori edge immediates 0, 1, 0x7FFF, 0x8000, 0xFFFF" {
+    for imm in [0u16, 1u16, 0x7FFFu16, 0x8000u16, 0xFFFFu16] {
+        let a = mips32_new(); mips_xori(mut a, .T4, .S0, imm); let d = isa_one(a)?
+        assert d.op == 0x0Eu32 && d.rs == 16u32 && d.rt == 12u32 && d.imm_u16 == imm.to_u32()
+    }
+}
+test "isa: lui edge immediates 0, 1, 0x8000, 0xFFFF with rs=0" {
+    for imm in [0u16, 1u16, 0x8000u16, 0xFFFFu16] {
+        let a = mips32_new(); mips_lui(mut a, .At, imm); let d = isa_one(a)?
+        assert d.op == 0x0Fu32 && d.rs == 0u32 && d.rt == 1u32 && d.imm_u16 == imm.to_u32()
+    }
+}
+test "isa: sll all shift amounts 0..31" {
+    for sa in 0u8..32u8 {
+        let a = mips32_new(); mips_sll(mut a, .T0, .A0, sa); let d = isa_one(a)?
+        assert d.op == 0u32 && d.funct == 0x00u32 && d.rs == 0u32 && d.rt == 4u32 && d.rd == 8u32 && d.sa == sa.to_u32()
+    }
+}
+test "isa: srl all shift amounts 0..31" {
+    for sa in 0u8..32u8 {
+        let a = mips32_new(); mips_srl(mut a, .T1, .A1, sa); let d = isa_one(a)?
+        assert d.op == 0u32 && d.funct == 0x02u32 && d.rs == 0u32 && d.rt == 5u32 && d.rd == 9u32 && d.sa == sa.to_u32()
+    }
+}
+test "isa: sra all shift amounts 0..31" {
+    for sa in 0u8..32u8 {
+        let a = mips32_new(); mips_sra(mut a, .T2, .A2, sa); let d = isa_one(a)?
+        assert d.op == 0u32 && d.funct == 0x03u32 && d.rs == 0u32 && d.rt == 6u32 && d.rd == 10u32 && d.sa == sa.to_u32()
+    }
+}
+test "isa: sllv/srlv/srav register fields (rs=shift, rt=src, rd=dst)" {
+    let a = mips32_new()
+    mips_sllv(mut a, .V0, .A0, .A1)
+    mips_srlv(mut a, .V1, .A2, .A3)
+    mips_srav(mut a, .T0, .S0, .S1)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64))
+    assert d0.op == 0u32 && d0.funct == 0x04u32 && d0.rd == 2u32 && d0.rt == 4u32 && d0.rs == 5u32
+    assert d1.op == 0u32 && d1.funct == 0x06u32 && d1.rd == 3u32 && d1.rt == 6u32 && d1.rs == 7u32
+    assert d2.op == 0u32 && d2.funct == 0x07u32 && d2.rd == 8u32 && d2.rt == 16u32 && d2.rs == 17u32
+}
+test "isa: rotr all shift amounts 0..31 sets rs=1" {
+    for sa in 0u8..32u8 {
+        let a = mips32_new(); mips_rotr(mut a, .T3, .A0, sa); let d = isa_one(a)?
+        assert d.op == 0u32 && d.funct == 0x02u32 && d.rs == 1u32 && d.rt == 4u32 && d.rd == 11u32 && d.sa == sa.to_u32()
+    }
+}
+test "isa: rotrv sets sa=1 funct=0x06" {
+    let a = mips32_new(); mips_rotrv(mut a, .T4, .A1, .A2); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 0x06u32 && d.sa == 1u32 && d.rd == 12u32 && d.rt == 5u32 && d.rs == 6u32
+}
+test "isa: movz and movn bitfields" {
+    let a = mips32_new()
+    mips_movz(mut a, .V0, .A0, .A1)
+    mips_movn(mut a, .V1, .A2, .A3)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0u32 && d0.funct == 0x0Au32 && d0.rd == 2u32 && d0.rs == 4u32 && d0.rt == 5u32
+    assert d1.op == 0u32 && d1.funct == 0x0Bu32 && d1.rd == 3u32 && d1.rs == 6u32 && d1.rt == 7u32
+}
+test "isa: li32 zero uses single addiu rt, $zero, 0" {
+    let a = mips32_new(); mips_li32(mut a, .V0, 0i32)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 4u64
+    let d = mips32_decode(isa_word_at(img, 0u64))
+    assert d.op == 0x09u32 && d.rs == 0u32 && d.rt == 2u32 && d.imm_i16 == 0i16
+}
+test "isa: li32 signed 16-bit -32768 and 32767 use single addiu" {
+    for v in [-32768i32, -1i32, 42i32, 32767i32] {
+        let a = mips32_new(); mips_li32(mut a, .T0, v)
+        let img = mips32_finish(mut a)?
+        assert img.text.len() == 4u64
+        let d = mips32_decode(isa_word_at(img, 0u64))
+        assert d.op == 0x09u32 && d.imm_i16 == v.to_i16()
+    }
+}
+test "isa: li32 upper-only 0x12340000 uses single lui" {
+    let a = mips32_new(); mips_li32(mut a, .T1, 0x1234_0000i32)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 4u64
+    let d = mips32_decode(isa_word_at(img, 0u64))
+    assert d.op == 0x0Fu32 && d.imm_u16 == 0x1234u32
+}
+test "isa: li32 full 32-bit 0xDEADBEEF uses lui + ori" {
+    let a = mips32_new(); mips_li32(mut a, .T2, 0xDEAD_BEEFu32.to_i32())
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x0Fu32 && d0.imm_u16 == 0xDEADu32
+    assert d1.op == 0x0Du32 && d1.imm_u16 == 0xBEEFu32
+}
+test "isa: li32 0x80000000 uses single lui 0x8000" {
+    let a = mips32_new(); mips_li32(mut a, .T3, 0x8000_0000u32.to_i32())
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 4u64
+    let d = mips32_decode(isa_word_at(img, 0u64))
+    assert d.op == 0x0Fu32 && d.imm_u16 == 0x8000u32
+}
+test "isa: li32 0x00008000 uses ori from $zero (or lui+ori)" {
+    let a = mips32_new(); mips_li32(mut a, .T4, 0x0000_8000i32)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 4u64 || img.text.len() == 8u64
+}
+
+// --- 36..52: Multiply / Divide & Memory (aligned + unaligned) ---
+
+test "isa: mult/multu/div/divu/mflo/mfhi bitfields" {
+    let a = mips32_new()
+    mips_mult(mut a, .A0, .A1)
+    mips_multu(mut a, .A2, .A3)
+    mips_div(mut a, .S0, .S1)
+    mips_divu(mut a, .S2, .S3)
+    mips_mflo(mut a, .V0)
+    mips_mfhi(mut a, .V1)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).funct == 0x18u32
+    assert mips32_decode(isa_word_at(img, 1u64)).funct == 0x19u32
+    assert mips32_decode(isa_word_at(img, 2u64)).funct == 0x1Au32
+    assert mips32_decode(isa_word_at(img, 3u64)).funct == 0x1Bu32
+    let d4 = mips32_decode(isa_word_at(img, 4u64))
+    let d5 = mips32_decode(isa_word_at(img, 5u64))
+    assert d4.op == 0u32 && d4.funct == 0x12u32 && d4.rd == 2u32 && d4.rs == 0u32 && d4.rt == 0u32
+    assert d5.op == 0u32 && d5.funct == 0x10u32 && d5.rd == 3u32 && d5.rs == 0u32 && d5.rt == 0u32
+}
+test "isa: lb/lbu/lh/lhu/lw opcodes and offsets" {
+    let a = mips32_new()
+    mips_lb(mut a, .T0, -1i16, .Sp)
+    mips_lbu(mut a, .T1, 0i16, .Sp)
+    mips_lh(mut a, .T2, 2i16, .Fp)
+    mips_lhu(mut a, .T3, -32768i16, .A0)
+    mips_lw(mut a, .T4, 32764i16, .A1)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).op == 0x20u32
+    assert mips32_decode(isa_word_at(img, 1u64)).op == 0x24u32
+    assert mips32_decode(isa_word_at(img, 2u64)).op == 0x21u32
+    assert mips32_decode(isa_word_at(img, 3u64)).op == 0x25u32 && mips32_decode(isa_word_at(img, 3u64)).imm_i16 == -32768i16
+    assert mips32_decode(isa_word_at(img, 4u64)).op == 0x23u32 && mips32_decode(isa_word_at(img, 4u64)).imm_i16 == 32764i16
+}
+test "isa: sb/sh/sw opcodes and offsets" {
+    let a = mips32_new()
+    mips_sb(mut a, .T0, 1i16, .A0)
+    mips_sh(mut a, .T1, 4i16, .A1)
+    mips_sw(mut a, .Ra, 28i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64))
+    assert d0.op == 0x28u32 && d0.rt == 8u32 && d0.rs == 4u32 && d0.imm_i16 == 1i16
+    assert d1.op == 0x29u32 && d1.rt == 9u32 && d1.rs == 5u32 && d1.imm_i16 == 4i16
+    assert d2.op == 0x2Bu32 && d2.rt == 31u32 && d2.rs == 29u32 && d2.imm_i16 == 28i16
+}
+test "isa: unaligned lwl/lwr/swl/swr opcodes" {
+    let a = mips32_new()
+    mips_lwl(mut a, .T0, 3i16, .A0)
+    mips_lwr(mut a, .T0, 0i16, .A0)
+    mips_swl(mut a, .T1, 3i16, .A1)
+    mips_swr(mut a, .T1, 0i16, .A1)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).op == 0x22u32
+    assert mips32_decode(isa_word_at(img, 1u64)).op == 0x26u32
+    assert mips32_decode(isa_word_at(img, 2u64)).op == 0x2Au32
+    assert mips32_decode(isa_word_at(img, 3u64)).op == 0x2Eu32
+}
+
+// --- 40..54: Control flow, branches, delay-slot nops, jumps ---
+
+test "isa: beq forward branch displacement and delay-slot nop" {
+    let a = mips32_new(); let lbl = mips_label(mut a)
+    mips_beq(mut a, .A0, .A1, lbl)
+    mips_addu(mut a, .V0, .A0, .A1)
+    mips_bind(mut a, lbl)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    assert d0.op == 0x04u32 && d0.rs == 4u32 && d0.rt == 5u32 && d0.imm_i16 == 2i16
+    assert isa_word_at(img, 1u64) == 0u32
+}
+test "isa: bne backward branch negative displacement" {
+    let a = mips32_new(); let lbl = mips_label(mut a)
+    mips_bind(mut a, lbl)
+    mips_addiu(mut a, .A0, .A0, -1i16)
+    mips_bne(mut a, .A0, .Zero, lbl)
+    let img = mips32_finish(mut a)?
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d1.op == 0x05u32 && d1.imm_i16 == -2i16
+    assert isa_word_at(img, 2u64) == 0u32
+}
+test "isa: blez/bgtz/bltz/bgez opcodes and rt discriminator" {
+    let a = mips32_new(); let lbl = mips_label(mut a)
+    mips_blez(mut a, .A0, lbl)
+    mips_bgtz(mut a, .A1, lbl)
+    mips_bltz(mut a, .A2, lbl)
+    mips_bgez(mut a, .A3, lbl)
+    mips_bind(mut a, lbl)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64))
+    let d4 = mips32_decode(isa_word_at(img, 4u64))
+    let d6 = mips32_decode(isa_word_at(img, 6u64))
+    assert d0.op == 0x06u32 && d0.rt == 0u32 && d0.rs == 4u32
+    assert d2.op == 0x07u32 && d2.rt == 0u32 && d2.rs == 5u32
+    assert d4.op == 0x01u32 && d4.rt == 0u32 && d4.rs == 6u32
+    assert d6.op == 0x01u32 && d6.rt == 1u32 && d6.rs == 7u32
+}
+test "isa: b (unconditional) encodes beq $zero, $zero, target + nop" {
+    let a = mips32_new(); let lbl = mips_label(mut a)
+    mips_b(mut a, lbl); mips_bind(mut a, lbl)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    assert d0.op == 0x04u32 && d0.rs == 0u32 && d0.rt == 0u32 && d0.imm_i16 == 1i16
+    assert isa_word_at(img, 1u64) == 0u32
+}
+test "isa: jr $ra emits SPECIAL 0x08 + delay-slot nop" {
+    let a = mips32_new(); mips_jr(mut a, .Ra)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    assert d0.op == 0u32 && d0.funct == 0x08u32 && d0.rs == 31u32 && isa_word_at(img, 1u64) == 0u32
+}
+test "isa: jalr $ra, $t9 emits SPECIAL 0x09 + delay-slot nop" {
+    let a = mips32_new(); mips_jalr(mut a, .Ra, .T9)
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    assert d0.op == 0u32 && d0.funct == 0x09u32 && d0.rd == 31u32 && d0.rs == 25u32 && isa_word_at(img, 1u64) == 0u32
+}
+test "isa: jal_sym records Mips26 reloc + op=0x03 + nop" {
+    let a = mips32_new(); mips_jal_sym(mut a, "callee")
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64 && mips32_decode(isa_word_at(img, 0u64)).op == 0x03u32 && isa_word_at(img, 1u64) == 0u32
+    assert img.relocs.len() == 1u64 && img.relocs[0].kind is RelocKind.Mips26 && img.relocs[0].symbol == "callee"
+}
+test "isa: j_sym records Mips26 reloc + op=0x02 + nop" {
+    let a = mips32_new(); mips_j_sym(mut a, "tail_target")
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64 && mips32_decode(isa_word_at(img, 0u64)).op == 0x02u32 && isa_word_at(img, 1u64) == 0u32
+    assert img.relocs.len() == 1u64 && img.relocs[0].kind is RelocKind.Mips26
+}
+test "isa: la_sym emits strictly paired lui(MipsHi16) + addiu(MipsLo16)" {
+    let a = mips32_new(); mips_la_sym(mut a, .A0, "global_sym")
+    let img = mips32_finish(mut a)?
+    assert img.text.len() == 8u64
+    assert mips32_decode(isa_word_at(img, 0u64)).op == 0x0Fu32
+    assert mips32_decode(isa_word_at(img, 1u64)).op == 0x09u32
+    assert img.relocs.len() == 2u64
+    assert img.relocs[0].kind is RelocKind.MipsHi16 && img.relocs[1].kind is RelocKind.MipsLo16
+}
+
+// --- 55..75: COP1 Single-Precision FPU (f32 only) ---
+
+test "isa: lwc1 and swc1 opcodes" {
+    let a = mips32_new()
+    mips_lwc1(mut a, .F12, 16i16, .Sp)
+    mips_swc1(mut a, .F0, -4i16, .Fp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x31u32 && d0.rt == 12u32 && d0.rs == 29u32 && d0.imm_i16 == 16i16
+    assert d1.op == 0x39u32 && d1.rt == 0u32 && d1.rs == 30u32 && d1.imm_i16 == -4i16
+}
+test "isa: mfc1 and mtc1 opcodes" {
+    let a = mips32_new()
+    mips_mfc1(mut a, .V0, .F0)
+    mips_mtc1(mut a, .A0, .F12)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x11u32 && d0.fmt == 0x00u32 && d0.rt == 2u32 && d0.fs == 0u32
+    assert d1.op == 0x11u32 && d1.fmt == 0x04u32 && d1.rt == 4u32 && d1.fs == 12u32
+}
+test "isa: add.s / sub.s / mul.s / div.s (fmt=16 single)" {
+    let a = mips32_new()
+    mips_add_s(mut a, .F0, .F12, .F14)
+    mips_sub_s(mut a, .F2, .F12, .F14)
+    mips_mul_s(mut a, .F4, .F12, .F14)
+    mips_div_s(mut a, .F6, .F12, .F14)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64))
+    let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x11u32 && d0.fmt == 16u32 && d0.funct == 0x00u32 && d0.fd == 0u32 && d0.fs == 12u32 && d0.ft == 14u32
+    assert d1.op == 0x11u32 && d1.fmt == 16u32 && d1.funct == 0x01u32 && d1.fd == 2u32
+    assert d2.op == 0x11u32 && d2.fmt == 16u32 && d2.funct == 0x02u32 && d2.fd == 4u32
+    assert d3.op == 0x11u32 && d3.fmt == 16u32 && d3.funct == 0x03u32 && d3.fd == 6u32
+}
+test "isa: sqrt.s / abs.s / mov.s / neg.s" {
+    let a = mips32_new()
+    mips_sqrt_s(mut a, .F0, .F12)
+    mips_abs_s(mut a, .F2, .F14)
+    mips_mov_s(mut a, .F4, .F16)
+    mips_neg_s(mut a, .F6, .F18)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).funct == 0x04u32
+    assert mips32_decode(isa_word_at(img, 1u64)).funct == 0x05u32
+    assert mips32_decode(isa_word_at(img, 2u64)).funct == 0x06u32
+    assert mips32_decode(isa_word_at(img, 3u64)).funct == 0x07u32
+}
+test "isa: trunc.w.s (fmt=16 funct=0x0D) and cvt.s.w (fmt=20 funct=0x20)" {
+    let a = mips32_new()
+    mips_trunc_w_s(mut a, .F0, .F12)
+    mips_cvt_s_w(mut a, .F2, .F14)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x11u32 && d0.fmt == 16u32 && d0.funct == 0x0Du32
+    assert d1.op == 0x11u32 && d1.fmt == 20u32 && d1.funct == 0x20u32
+}
+test "isa: c.eq.s / c.lt.s / c.le.s (funct 0x32 / 0x3C / 0x3E)" {
+    let a = mips32_new()
+    mips_c_eq_s(mut a, .F12, .F14)
+    mips_c_lt_s(mut a, .F12, .F14)
+    mips_c_le_s(mut a, .F12, .F14)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).funct == 0x32u32
+    assert mips32_decode(isa_word_at(img, 1u64)).funct == 0x3Cu32
+    assert mips32_decode(isa_word_at(img, 2u64)).funct == 0x3Eu32
+}
+test "isa: bc1f and bc1t opcodes (fmt=8, ft=0/1) + nop" {
+    let a = mips32_new(); let lbl = mips_label(mut a)
+    mips_bc1f(mut a, lbl)
+    mips_bc1t(mut a, lbl)
+    mips_bind(mut a, lbl)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64))
+    assert d0.op == 0x11u32 && d0.fmt == 8u32 && d0.ft == 0u32
+    assert d2.op == 0x11u32 && d2.fmt == 8u32 && d2.ft == 1u32
+}
+test "isa: cfc1 and ctc1 FCSR ($31) bitfields" {
+    let a = mips32_new()
+    mips_cfc1(mut a, .V0, 31u8)
+    mips_ctc1(mut a, .A0, 31u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x11u32 && d0.fmt == 0x02u32 && d0.rt == 2u32 && d0.fs == 31u32
+    assert d1.op == 0x11u32 && d1.fmt == 0x06u32 && d1.rt == 4u32 && d1.fs == 31u32
+}
+
+// --- 76..98: MIPS32r2 + Allegrex Extensions ---
+
+test "isa: seb / seh / wsbh (SPECIAL3/BSHFL)" {
+    let a = mips32_new()
+    mips_seb(mut a, .V0, .A0)
+    mips_seh(mut a, .V1, .A1)
+    mips_wsbh(mut a, .T0, .A2)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64))
+    assert d0.op == 0x1Fu32 && d0.sa == 0x10u32 && d0.funct == 0x20u32 && d0.rd == 2u32 && d0.rt == 4u32
+    assert d1.op == 0x1Fu32 && d1.sa == 0x18u32 && d1.funct == 0x20u32 && d1.rd == 3u32 && d1.rt == 5u32
+    assert d2.op == 0x1Fu32 && d2.sa == 0x02u32 && d2.funct == 0x20u32 && d2.rd == 8u32 && d2.rt == 6u32
+}
+test "isa: ext pos/size bitfields (msbd = size-1)" {
+    let a = mips32_new(); mips_ext(mut a, .V0, .A0, 8u8, 12u8); let d = isa_one(a)?
+    assert d.op == 0x1Fu32 && d.funct == 0x00u32 && d.rs == 4u32 && d.rt == 2u32 && d.rd == 11u32 && d.sa == 8u32
+}
+test "isa: ins pos/size bitfields (msb = pos+size-1)" {
+    let a = mips32_new(); mips_ins(mut a, .V0, .A0, 4u8, 8u8); let d = isa_one(a)?
+    assert d.op == 0x1Fu32 && d.funct == 0x04u32 && d.rs == 4u32 && d.rt == 2u32 && d.rd == 11u32 && d.sa == 4u32
+}
+test "isa: allegrex clz (SPECIAL 0x16) vs generic clz (SPECIAL2 0x20)" {
+    let a1 = mips32_new_for(MIPS_FEATURES_ALLEGREX); mips_clz(mut a1, .V0, .A0); let d1 = isa_one(a1)?
+    let a2 = mips32_new_for(MIPS_FEATURES_GENERIC); mips_clz(mut a2, .V0, .A0); let d2 = isa_one(a2)?
+    assert d1.op == 0x00u32 && d1.funct == 0x16u32 && d1.rd == 2u32 && d1.rs == 4u32
+    assert d2.op == 0x1Cu32 && d2.funct == 0x20u32 && d2.rd == 2u32 && d2.rs == 4u32
+}
+test "isa: allegrex clo (SPECIAL 0x17)" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX); mips_allegrex_clo(mut a, .V1, .A1); let d = isa_one(a)?
+    assert d.op == 0x00u32 && d.funct == 0x17u32 && d.rd == 3u32 && d.rs == 5u32
+}
+test "isa: allegrex max (SPECIAL 0x2C) and min (SPECIAL 0x2D)" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_allegrex_max(mut a, .V0, .A0, .A1)
+    mips_allegrex_min(mut a, .V1, .A2, .A3)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0u32 && d0.funct == 0x2Cu32 && d0.rd == 2u32 && d0.rs == 4u32 && d0.rt == 5u32
+    assert d1.op == 0u32 && d1.funct == 0x2Du32 && d1.rd == 3u32 && d1.rs == 6u32 && d1.rt == 7u32
+}
+test "isa: allegrex wsbw (SPECIAL3 sa=0x03) and bitrev (SPECIAL3 sa=0x14)" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_allegrex_wsbw(mut a, .V0, .A0)
+    mips_allegrex_bitrev(mut a, .V1, .A1)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64))
+    let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x1Fu32 && d0.sa == 0x03u32 && d0.funct == 0x20u32 && d0.rd == 2u32 && d0.rt == 4u32
+    assert d1.op == 0x1Fu32 && d1.sa == 0x14u32 && d1.funct == 0x20u32 && d1.rd == 3u32 && d1.rt == 5u32
+}
+test "isa: allegrex madd/maddu/msub/msubu (SPECIAL 0x1C/0x1D/0x2E/0x2F)" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_allegrex_madd(mut a, .A0, .A1)
+    mips_allegrex_maddu(mut a, .A0, .A1)
+    mips_allegrex_msub(mut a, .A2, .A3)
+    mips_allegrex_msubu(mut a, .A2, .A3)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).funct == 0x1Cu32
+    assert mips32_decode(isa_word_at(img, 1u64)).funct == 0x1Du32
+    assert mips32_decode(isa_word_at(img, 2u64)).funct == 0x2Eu32
+    assert mips32_decode(isa_word_at(img, 3u64)).funct == 0x2Fu32
+}
+
+// --- 99..112: Cache, CP0 (mfc0/mtc0 across rd=0..31, sel=0..7), Allegrex mfic/mtic ---
+
+test "isa: cache ops 0x08 (I-inval), 0x19 (D-inval), 0x1A (D-wb), 0x1B (D-wb-inval)" {
+    for cop in [0x08u8, 0x19u8, 0x1Au8, 0x1Bu8] {
+        let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+        mips_cache(mut a, .A0, cop, 64i16); let d = isa_one(a)?
+        assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == cop.to_u32() && d.imm_i16 == 64i16
+    }
+}
+test "isa: cache negative and max offsets -32768, -64, 0, 32704" {
+    for off in [-32768i16, -64i16, 0i16, 32704i16] {
+        let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+        mips_cache(mut a, .S0, 0x1Au8, off); let d = isa_one(a)?
+        assert d.op == 0x2Fu32 && d.rs == 16u32 && d.rt == 0x1Au32 && d.imm_i16 == off
+    }
+}
+test "isa: mfc0 across all rd=0..31 and sel=0..7" {
+    for rd in 0u8..32u8 {
+        for sel in 0u8..8u8 {
+            let a = mips32_new(); mips_mfc0(mut a, .V0, rd, sel); let d = isa_one(a)?
+            assert d.op == 0x10u32 && d.rs == 0x00u32 && d.rt == 2u32 && d.rd == rd.to_u32() && d.sel == sel.to_u32()
+        }
+    }
+}
+test "isa: mtc0 across all rd=0..31 and sel=0..7" {
+    for rd in 0u8..32u8 {
+        for sel in 0u8..8u8 {
+            let a = mips32_new(); mips_mtc0(mut a, .A0, rd, sel); let d = isa_one(a)?
+            assert d.op == 0x10u32 && d.rs == 0x04u32 && d.rt == 4u32 && d.rd == rd.to_u32() && d.sel == sel.to_u32()
+        }
+    }
+}
+test "isa: mfic across all 32 GPRs encodes 0x70000024 | (rt << 16)" {
+    for i in 0u64..32u64 {
+        let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+        mips_mfic(mut a, ALL_GPRS[i]); let d = isa_one(a)?
+        assert d.op == 0x1Cu32 && d.rs == 0u32 && d.rt == i.to_u32() && d.rd == 0u32 && d.funct == 0x24u32
+    }
+}
+test "isa: mtic across all 32 GPRs encodes 0x70000026 | (rt << 16)" {
+    for i in 0u64..32u64 {
+        let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+        mips_mtic(mut a, ALL_GPRS[i]); let d = isa_one(a)?
+        assert d.op == 0x1Cu32 && d.rs == 0u32 && d.rt == i.to_u32() && d.rd == 0u32 && d.funct == 0x26u32
+    }
+}
+test "isa: mips32_decode golden word checks (addiu, lw, sw, sync, eret, cache, mfc0, mfic)" {
+    assert mips32_decode(0x27BD_FFE8u32).op == 0x09u32 && mips32_decode(0x27BD_FFE8u32).imm_i16 == -24i16
+    assert mips32_decode(0x8FBF_0014u32).op == 0x23u32 && mips32_decode(0x8FBF_0014u32).rt == 31u32
+    assert mips32_decode(0xAFBF_0014u32).op == 0x2Bu32 && mips32_decode(0xAFBF_0014u32).rt == 31u32
+    assert mips32_decode(0x0000_000Fu32).funct == 0x0Fu32
+    assert mips32_decode(0x4200_0018u32).funct == 0x18u32
+    assert mips32_decode(0xBC9A_0000u32).op == 0x2Fu32 && mips32_decode(0xBC9A_0000u32).rt == 0x1Au32
+    assert mips32_decode(0x4002_4800u32).op == 0x10u32 && mips32_decode(0x4002_4800u32).rd == 9u32
+    assert mips32_decode(0x7002_0024u32).op == 0x1Cu32 && mips32_decode(0x7002_0024u32).funct == 0x24u32
+}
+
+// --- Expanded per-opcode & boundary decoder tests ---
+test "isa r-type addu: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_addu(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 33u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type subu: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_subu(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 35u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type and: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_and(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 36u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type or: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_or(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 37u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type xor: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_xor(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 38u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type nor: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_nor(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 39u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type slt: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_slt(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 42u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type sltu: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_sltu(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 43u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type movz: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_movz(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 10u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa r-type movn: distinct rd/rs/rt fields decode without overlap" {
+    let a = mips32_new(); mips_movn(mut a, .S7, .T8, .Ra); let d = isa_one(a)?
+    assert d.op == 0u32 && d.funct == 11u32 && d.rd == 23u32 && d.rs == 24u32 && d.rt == 31u32 && d.sa == 0u32
+}
+test "isa reg Zero: mfic/mtic/move preserve exact register 0" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .Zero); mips_mtic(mut a, .Zero); mips_move(mut a, .Zero, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 0u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 0u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 0u32
+}
+test "isa reg At: mfic/mtic/move preserve exact register 1" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .At); mips_mtic(mut a, .At); mips_move(mut a, .At, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 1u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 1u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 1u32
+}
+test "isa reg V0: mfic/mtic/move preserve exact register 2" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .V0); mips_mtic(mut a, .V0); mips_move(mut a, .V0, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 2u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 2u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 2u32
+}
+test "isa reg V1: mfic/mtic/move preserve exact register 3" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .V1); mips_mtic(mut a, .V1); mips_move(mut a, .V1, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 3u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 3u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 3u32
+}
+test "isa reg A0: mfic/mtic/move preserve exact register 4" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .A0); mips_mtic(mut a, .A0); mips_move(mut a, .A0, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 4u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 4u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 4u32
+}
+test "isa reg A1: mfic/mtic/move preserve exact register 5" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .A1); mips_mtic(mut a, .A1); mips_move(mut a, .A1, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 5u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 5u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 5u32
+}
+test "isa reg A2: mfic/mtic/move preserve exact register 6" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .A2); mips_mtic(mut a, .A2); mips_move(mut a, .A2, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 6u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 6u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 6u32
+}
+test "isa reg A3: mfic/mtic/move preserve exact register 7" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .A3); mips_mtic(mut a, .A3); mips_move(mut a, .A3, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 7u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 7u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 7u32
+}
+test "isa reg S0: mfic/mtic/move preserve exact register 16" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .S0); mips_mtic(mut a, .S0); mips_move(mut a, .S0, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 16u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 16u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 16u32
+}
+test "isa reg S7: mfic/mtic/move preserve exact register 23" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .S7); mips_mtic(mut a, .S7); mips_move(mut a, .S7, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 23u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 23u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 23u32
+}
+test "isa reg T9: mfic/mtic/move preserve exact register 25" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .T9); mips_mtic(mut a, .T9); mips_move(mut a, .T9, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 25u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 25u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 25u32
+}
+test "isa reg Gp: mfic/mtic/move preserve exact register 28" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .Gp); mips_mtic(mut a, .Gp); mips_move(mut a, .Gp, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 28u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 28u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 28u32
+}
+test "isa reg Sp: mfic/mtic/move preserve exact register 29" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .Sp); mips_mtic(mut a, .Sp); mips_move(mut a, .Sp, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 29u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 29u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 29u32
+}
+test "isa reg Fp: mfic/mtic/move preserve exact register 30" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .Fp); mips_mtic(mut a, .Fp); mips_move(mut a, .Fp, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 30u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 30u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 30u32
+}
+test "isa reg Ra: mfic/mtic/move preserve exact register 31" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_mfic(mut a, .Ra); mips_mtic(mut a, .Ra); mips_move(mut a, .Ra, .A0)
+    let img = mips32_finish(mut a)?
+    assert mips32_decode(isa_word_at(img, 0u64)).rt == 31u32
+    assert mips32_decode(isa_word_at(img, 1u64)).rt == 31u32
+    assert mips32_decode(isa_word_at(img, 2u64)).rd == 31u32
+}
+test "isa cache i_idx_inval (op=0x04): base=$a0 offset=-64" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, .A0, 4u8, -64i16); let d = isa_one(a)?
+    assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == 4u32 && d.imm_i16 == -64i16
+}
+test "isa cache i_hit_inval (op=0x08): base=$a0 offset=-64" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, .A0, 8u8, -64i16); let d = isa_one(a)?
+    assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == 8u32 && d.imm_i16 == -64i16
+}
+test "isa cache d_idx_wb_inval (op=0x14): base=$a0 offset=-64" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, .A0, 20u8, -64i16); let d = isa_one(a)?
+    assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == 20u32 && d.imm_i16 == -64i16
+}
+test "isa cache d_hit_inval_alt (op=0x18): base=$a0 offset=-64" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, .A0, 24u8, -64i16); let d = isa_one(a)?
+    assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == 24u32 && d.imm_i16 == -64i16
+}
+test "isa cache d_hit_inval (op=0x19): base=$a0 offset=-64" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, .A0, 25u8, -64i16); let d = isa_one(a)?
+    assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == 25u32 && d.imm_i16 == -64i16
+}
+test "isa cache d_hit_wb (op=0x1A): base=$a0 offset=-64" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, .A0, 26u8, -64i16); let d = isa_one(a)?
+    assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == 26u32 && d.imm_i16 == -64i16
+}
+test "isa cache d_hit_wb_inval (op=0x1B): base=$a0 offset=-64" {
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_cache(mut a, .A0, 27u8, -64i16); let d = isa_one(a)?
+    assert d.op == 0x2Fu32 && d.rs == 4u32 && d.rt == 27u32 && d.imm_i16 == -64i16
+}
+test "isa cp0 Count (rd=9): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 9u8, 0u8); mips_mtc0(mut a, .A0, 9u8, 0u8)
+    mips_mfc0(mut a, .V1, 9u8, 1u8); mips_mtc0(mut a, .A1, 9u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 9u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 9u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 9u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 9u32 && d3.sel == 1u32
+}
+test "isa cp0 Compare (rd=11): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 11u8, 0u8); mips_mtc0(mut a, .A0, 11u8, 0u8)
+    mips_mfc0(mut a, .V1, 11u8, 1u8); mips_mtc0(mut a, .A1, 11u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 11u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 11u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 11u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 11u32 && d3.sel == 1u32
+}
+test "isa cp0 Status (rd=12): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 12u8, 0u8); mips_mtc0(mut a, .A0, 12u8, 0u8)
+    mips_mfc0(mut a, .V1, 12u8, 1u8); mips_mtc0(mut a, .A1, 12u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 12u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 12u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 12u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 12u32 && d3.sel == 1u32
+}
+test "isa cp0 Cause (rd=13): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 13u8, 0u8); mips_mtc0(mut a, .A0, 13u8, 0u8)
+    mips_mfc0(mut a, .V1, 13u8, 1u8); mips_mtc0(mut a, .A1, 13u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 13u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 13u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 13u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 13u32 && d3.sel == 1u32
+}
+test "isa cp0 EPC (rd=14): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 14u8, 0u8); mips_mtc0(mut a, .A0, 14u8, 0u8)
+    mips_mfc0(mut a, .V1, 14u8, 1u8); mips_mtc0(mut a, .A1, 14u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 14u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 14u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 14u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 14u32 && d3.sel == 1u32
+}
+test "isa cp0 PRId (rd=15): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 15u8, 0u8); mips_mtc0(mut a, .A0, 15u8, 0u8)
+    mips_mfc0(mut a, .V1, 15u8, 1u8); mips_mtc0(mut a, .A1, 15u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 15u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 15u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 15u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 15u32 && d3.sel == 1u32
+}
+test "isa cp0 Config (rd=16): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 16u8, 0u8); mips_mtc0(mut a, .A0, 16u8, 0u8)
+    mips_mfc0(mut a, .V1, 16u8, 1u8); mips_mtc0(mut a, .A1, 16u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 16u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 16u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 16u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 16u32 && d3.sel == 1u32
+}
+test "isa cp0 ErrorEPC (rd=30): mfc0 and mtc0 sel=0 and sel=1" {
+    let a = mips32_new()
+    mips_mfc0(mut a, .V0, 30u8, 0u8); mips_mtc0(mut a, .A0, 30u8, 0u8)
+    mips_mfc0(mut a, .V1, 30u8, 1u8); mips_mtc0(mut a, .A1, 30u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    let d2 = mips32_decode(isa_word_at(img, 2u64)); let d3 = mips32_decode(isa_word_at(img, 3u64))
+    assert d0.op == 0x10u32 && d0.rs == 0u32 && d0.rd == 30u32 && d0.sel == 0u32
+    assert d1.op == 0x10u32 && d1.rs == 4u32 && d1.rd == 30u32 && d1.sel == 0u32
+    assert d2.op == 0x10u32 && d2.rs == 0u32 && d2.rd == 30u32 && d2.sel == 1u32
+    assert d3.op == 0x10u32 && d3.rs == 4u32 && d3.rd == 30u32 && d3.sel == 1u32
+}
+test "isa cop1 add.s F0,F2,F4: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_add_s(mut a, .F0, .F2, .F4); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 0u32 && d.fd == 0u32 && d.fs == 2u32 && d.ft == 4u32
+}
+test "isa cop1 add.s F20,F22,F24: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_add_s(mut a, .F20, .F22, .F24); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 0u32 && d.fd == 20u32 && d.fs == 22u32 && d.ft == 24u32
+}
+test "isa cop1 add.s F26,F28,F30: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_add_s(mut a, .F26, .F28, .F30); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 0u32 && d.fd == 26u32 && d.fs == 28u32 && d.ft == 30u32
+}
+test "isa cop1 sub.s F0,F2,F4: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_sub_s(mut a, .F0, .F2, .F4); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 1u32 && d.fd == 0u32 && d.fs == 2u32 && d.ft == 4u32
+}
+test "isa cop1 sub.s F20,F22,F24: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_sub_s(mut a, .F20, .F22, .F24); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 1u32 && d.fd == 20u32 && d.fs == 22u32 && d.ft == 24u32
+}
+test "isa cop1 sub.s F26,F28,F30: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_sub_s(mut a, .F26, .F28, .F30); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 1u32 && d.fd == 26u32 && d.fs == 28u32 && d.ft == 30u32
+}
+test "isa cop1 mul.s F0,F2,F4: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_mul_s(mut a, .F0, .F2, .F4); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 2u32 && d.fd == 0u32 && d.fs == 2u32 && d.ft == 4u32
+}
+test "isa cop1 mul.s F20,F22,F24: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_mul_s(mut a, .F20, .F22, .F24); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 2u32 && d.fd == 20u32 && d.fs == 22u32 && d.ft == 24u32
+}
+test "isa cop1 mul.s F26,F28,F30: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_mul_s(mut a, .F26, .F28, .F30); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 2u32 && d.fd == 26u32 && d.fs == 28u32 && d.ft == 30u32
+}
+test "isa cop1 div.s F0,F2,F4: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_div_s(mut a, .F0, .F2, .F4); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 3u32 && d.fd == 0u32 && d.fs == 2u32 && d.ft == 4u32
+}
+test "isa cop1 div.s F20,F22,F24: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_div_s(mut a, .F20, .F22, .F24); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 3u32 && d.fd == 20u32 && d.fs == 22u32 && d.ft == 24u32
+}
+test "isa cop1 div.s F26,F28,F30: exact single-fmt bitfields" {
+    let a = mips32_new(); mips_div_s(mut a, .F26, .F28, .F30); let d = isa_one(a)?
+    assert d.op == 0x11u32 && d.fmt == 16u32 && d.funct == 3u32 && d.fd == 26u32 && d.fs == 28u32 && d.ft == 30u32
+}
+test "isa mem lb: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_lb(mut a, .T5, -32768i16, .Fp); mips_lb(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 32u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 32u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem lbu: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_lbu(mut a, .T5, -32768i16, .Fp); mips_lbu(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 36u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 36u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem lh: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_lh(mut a, .T5, -32768i16, .Fp); mips_lh(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 33u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 33u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem lhu: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_lhu(mut a, .T5, -32768i16, .Fp); mips_lhu(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 37u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 37u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem lw: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_lw(mut a, .T5, -32768i16, .Fp); mips_lw(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 35u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 35u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem sb: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_sb(mut a, .T5, -32768i16, .Fp); mips_sb(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 40u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 40u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem sh: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_sh(mut a, .T5, -32768i16, .Fp); mips_sh(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 41u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 41u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem sw: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_sw(mut a, .T5, -32768i16, .Fp); mips_sw(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 43u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 43u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem lwl: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_lwl(mut a, .T5, -32768i16, .Fp); mips_lwl(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 34u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 34u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem lwr: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_lwr(mut a, .T5, -32768i16, .Fp); mips_lwr(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 38u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 38u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem swl: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_swl(mut a, .T5, -32768i16, .Fp); mips_swl(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 42u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 42u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa mem swr: negative -32768 and positive 32764 offsets" {
+    let a = mips32_new(); mips_swr(mut a, .T5, -32768i16, .Fp); mips_swr(mut a, .T6, 32764i16, .Sp)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 46u32 && d0.rt == 13u32 && d0.rs == 30u32 && d0.imm_i16 == -32768i16
+    assert d1.op == 46u32 && d1.rt == 14u32 && d1.rs == 29u32 && d1.imm_i16 == 32764i16
+}
+test "isa ext/ins pos=0 size=1: exact msbd/msb fields" {
+    let a = mips32_new(); mips_ext(mut a, .T0, .A0, 0u8, 1u8); mips_ins(mut a, .T1, .A1, 0u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x1Fu32 && d0.funct == 0x00u32 && d0.sa == 0u32 && d0.rd == 0u32
+    assert d1.op == 0x1Fu32 && d1.funct == 0x04u32 && d1.sa == 0u32 && d1.rd == 0u32
+}
+test "isa ext/ins pos=0 size=32: exact msbd/msb fields" {
+    let a = mips32_new(); mips_ext(mut a, .T0, .A0, 0u8, 32u8); mips_ins(mut a, .T1, .A1, 0u8, 32u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x1Fu32 && d0.funct == 0x00u32 && d0.sa == 0u32 && d0.rd == 31u32
+    assert d1.op == 0x1Fu32 && d1.funct == 0x04u32 && d1.sa == 0u32 && d1.rd == 31u32
+}
+test "isa ext/ins pos=8 size=8: exact msbd/msb fields" {
+    let a = mips32_new(); mips_ext(mut a, .T0, .A0, 8u8, 8u8); mips_ins(mut a, .T1, .A1, 8u8, 8u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x1Fu32 && d0.funct == 0x00u32 && d0.sa == 8u32 && d0.rd == 7u32
+    assert d1.op == 0x1Fu32 && d1.funct == 0x04u32 && d1.sa == 8u32 && d1.rd == 15u32
+}
+test "isa ext/ins pos=16 size=16: exact msbd/msb fields" {
+    let a = mips32_new(); mips_ext(mut a, .T0, .A0, 16u8, 16u8); mips_ins(mut a, .T1, .A1, 16u8, 16u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x1Fu32 && d0.funct == 0x00u32 && d0.sa == 16u32 && d0.rd == 15u32
+    assert d1.op == 0x1Fu32 && d1.funct == 0x04u32 && d1.sa == 16u32 && d1.rd == 31u32
+}
+test "isa ext/ins pos=24 size=8: exact msbd/msb fields" {
+    let a = mips32_new(); mips_ext(mut a, .T0, .A0, 24u8, 8u8); mips_ins(mut a, .T1, .A1, 24u8, 8u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x1Fu32 && d0.funct == 0x00u32 && d0.sa == 24u32 && d0.rd == 7u32
+    assert d1.op == 0x1Fu32 && d1.funct == 0x04u32 && d1.sa == 24u32 && d1.rd == 31u32
+}
+test "isa ext/ins pos=31 size=1: exact msbd/msb fields" {
+    let a = mips32_new(); mips_ext(mut a, .T0, .A0, 31u8, 1u8); mips_ins(mut a, .T1, .A1, 31u8, 1u8)
+    let img = mips32_finish(mut a)?
+    let d0 = mips32_decode(isa_word_at(img, 0u64)); let d1 = mips32_decode(isa_word_at(img, 1u64))
+    assert d0.op == 0x1Fu32 && d0.funct == 0x00u32 && d0.sa == 31u32 && d0.rd == 0u32
+    assert d1.op == 0x1Fu32 && d1.funct == 0x04u32 && d1.sa == 31u32 && d1.rd == 31u32
+}

@@ -1,0 +1,96 @@
+/// Torture t02: Large stack frames (> 32 KB biased-$fp), mutual recursion, dense/sparse switch,
+/// unaligned LoadLe/StoreLe at byte offsets 0..7, and indirect CallFn under canary.S.
+namespace psp_torture_02
+
+priv extern service PspHarness {
+    fn log_i32(tag: i32, val: i32) = "psp_test_log_i32"
+}
+
+priv fn large_frame_probe(seed: i32) -> i32 {
+    // 5000 * 4 = 20,000 bytes (temp + local slot = 40,000 bytes > 32,768 signed 16-bit offset boundary!).
+    let big: [i32; 5000] = [0i32; 5000]
+    let s = std.i32.black_box(seed)
+    big[0] = s + 11i32
+    big[2047] = s + 22i32
+    big[4096] = s + 33i32
+    big[4999] = s + 44i32
+    std.i32.black_box(big[0]) + std.i32.black_box(big[2047]) + std.i32.black_box(big[4096]) + std.i32.black_box(big[4999])
+}
+
+priv fn mut_even(n: i32) -> i32 {
+    let bn = std.i32.black_box(n)
+    if bn == 0i32 { 1i32 } else { mut_odd(bn - 1i32) + 2i32 }
+}
+
+priv fn mut_odd(n: i32) -> i32 {
+    let bn = std.i32.black_box(n)
+    if bn == 0i32 { 0i32 } else { mut_even(bn - 1i32) + 3i32 }
+}
+
+priv fn switch_dense(x: i32) -> i32 {
+    match std.i32.black_box(x) {
+        0 => 101i32
+        1 => 202i32
+        2 => 303i32
+        3 => 404i32
+        4 => 505i32
+        5 => 606i32
+        6 => 707i32
+        7 => 808i32
+        _ => -1i32
+    }
+}
+
+priv fn switch_sparse(x: i32) -> i32 {
+    match std.i32.black_box(x) {
+        -1000 => 11i32
+        0 => 22i32
+        77 => 33i32
+        4096 => 44i32
+        100000 => 55i32
+        _ => 99i32
+    }
+}
+
+priv fn op_add(a: i32, b: i32) -> i32 { a + b }
+priv fn op_mul(a: i32, b: i32) -> i32 { a * b }
+
+priv fn apply_indirect(f: fn(i32, i32) -> i32, a: i32, b: i32) -> i32 {
+    f(std.i32.black_box(a), std.i32.black_box(b))
+}
+
+priv fn unaligned_le_probe() -> i32 {
+    let buf: [u8; 16] = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xBAu8, 0xDCu8, 0xFEu8,
+    ]
+    let acc: u32 = 0u32
+    for off in 0u64..8u64 {
+        let b0 = std.u8.black_box(buf[off]).to_u32()
+        let b1 = std.u8.black_box(buf[off + 1u64]).to_u32()
+        let b2 = std.u8.black_box(buf[off + 2u64]).to_u32()
+        let b3 = std.u8.black_box(buf[off + 3u64]).to_u32()
+        let w = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        acc = acc ^ w
+    }
+    (acc & 0x7FFF_FFFFu32).to_i32()
+}
+
+@export("blood_test_main")
+pub fn blood_test_main() -> i32 {
+    let r1 = large_frame_probe(100i32)
+    let r2 = mut_even(12i32) + mut_odd(11i32)
+    let r3 = switch_dense(0i32) + switch_dense(4i32) + switch_dense(7i32) + switch_dense(99i32)
+    let r4 = switch_sparse(-1000i32) + switch_sparse(4096i32) + switch_sparse(100000i32) + switch_sparse(5i32)
+    let r5 = apply_indirect(op_add, 19i32, 23i32) + apply_indirect(op_mul, 6i32, 7i32)
+    let r6 = unaligned_le_probe()
+    provide { PspHarness } {
+        PspHarness.log_i32(1i32, r1)
+        PspHarness.log_i32(2i32, r2)
+        PspHarness.log_i32(3i32, r3)
+        PspHarness.log_i32(4i32, r4)
+        PspHarness.log_i32(5i32, r5)
+        PspHarness.log_i32(6i32, r6)
+    }
+    (r1 + r2 + r3 + r4 + r5 + r6) & 0x7FFF_FFFFi32
+}

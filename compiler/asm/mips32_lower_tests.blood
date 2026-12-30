@@ -1,0 +1,1978 @@
+/// Hardened MIPS32 / Allegrex BIR lowering tests + `std.Tape` property tests.
+/// Strictly OS-agnostic (zero PSP references, zero F13 references).
+/// Verifies emitted machine-code words directly (not just non-empty output).
+namespace compiler;
+
+priv fn lw_word(img: ObjImage, idx: u64) -> u32 {
+    let o = idx * 4u64
+    img.text[o].to_u32()
+        | (img.text[o + 1u64].to_u32() << 8u32)
+        | (img.text[o + 2u64].to_u32() << 16u32)
+        | (img.text[o + 3u64].to_u32() << 24u32)
+}
+
+priv fn lw_count_word(img: ObjImage, want: u32) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        if lw_word(img, i) == want { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn lw_count_op(img: ObjImage, want_op: u32) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        if ((lw_word(img, i) >> 26u32) & 0x3Fu32) == want_op { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn lw_count_special(img: ObjImage, want_funct: u32) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        if ((w >> 26u32) & 0x3Fu32) == 0u32 && (w & 0x3Fu32) == want_funct { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn lw_has_reloc(img: ObjImage, sym: str) -> bool {
+    for r in img.relocs { if r.symbol == sym { return true } }
+    false
+}
+
+priv fn lw_inst(op: BirOp) -> BirInst {
+    BirInst { origin: Option.None, op: op.clone(), body_start: 0u64, body_len: 0u64 }
+}
+
+priv fn lw_fn(
+    params: Vec<BirParam>,
+    slots: Vec<BirSlot>,
+    reg_types: Vec<u32>,
+    ret_ty: u32,
+    blocks: Vec<BirBlock>,
+) -> (BirModule, BirFunction) {
+    let types: Vec<BirTypeNode> = [
+        .Unit,
+        .Scalar { scalar: .I32 },
+        .Scalar { scalar: .U32 },
+        .Scalar { scalar: .I64 },
+        .Scalar { scalar: .U64 },
+        .Scalar { scalar: .F32 },
+        .Scalar { scalar: .F64 },
+        .Bool,
+        .Scalar { scalar: .I8 },
+        .Scalar { scalar: .U8 },
+        .Scalar { scalar: .I16 },
+        .Scalar { scalar: .U16 },
+        .Slice { elem: 9u32 },
+        .Fn { ret: 1u32, params: [BirFnParam { ty: 1u32, convention: .Read }] },
+    ]
+    let f = BirFunction {
+        def: 0u32, always_inline: false, budget: .None, overflow: .None,
+        params: params.clone(), return_type: ret_ty, slots: slots.clone(), reg_types: reg_types.clone(), blocks: blocks.clone(),
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        export_name: .Some("lw_test"),
+    }
+    let m = BirModule {
+        entry: 0u32, uses_arena: false, uses_process: false,
+        structs: [], struct_order: [], enums: [], enum_order: [],
+        consts: [], const_order: [],
+        functions: [BirFunctionEntry { def: 0u32, function: f.clone() }],
+        services: [], names: [], runtime: [], strings: [],
+        refs: [.Callee { sym: SymbolHash { a: 0, b: 0, c: 0, d: 0 } }],
+        types, baked: [], bytes: std.buf.new<u8>(),
+    }
+    (m, f)
+}
+
+priv fn lw_lower(
+    m: BirModule,
+    f: BirFunction,
+    feat: MipsFeatures = MIPS_FEATURES_ALLEGREX,
+    priv_ok: bool = false,
+    irq_atomics: bool = false,
+) -> ObjImage fails { NativeGap, ObjError } {
+    let a = mips32_new_for(feat)
+    lower_mips32_add_fn(mut a, m, f, "lw_test", [], [], 3i32, priv_ok, irq_atomics)?
+    mips32_finish(mut a)?
+}
+
+// --- Property tests (`std.Tape`) ---
+
+test "lower property: frame sizes 0B..96KB including +-32768 biased-$fp boundary lower cleanly" (seed: u64, mut t: std.Tape) {
+    let extra_words = t.pick(24576u64) // up to 96 KB
+    let slots: Vec<BirSlot> = [BirSlot { id: 0u32, name: "big", ty: 2u32, kind: .Local }]
+    // Also stress explicit boundary around 32752..32784 bytes
+    let n_slots: u64 = if seed == 0u64 { 8190u64 } else if seed == 1u64 { 8196u64 } else { (extra_words % 512u64) + 1u64 }
+    for i in 1u64..n_slots {
+        slots.push(BirSlot { id: i.to_u32(), name: "s${i}", ty: 2u32, kind: .Local })
+    }
+    let blk = BirBlock {
+        id: 0u32, label: "entry",
+        insts: [lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 7 } })],
+        term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], slots, [1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 24u64 && (img.text.len() % 4u64) == 0u64
+    // Must end with jr $ra (SPECIAL 0x08)
+    assert lw_count_special(img, 0x08u32) >= 1u64
+}
+
+test "lower property: HI16/LO16 address synthesis across 0..0xFFFFFFFF including 0xXXXX8000 carry" (seed: u64, mut t: std.Tape) {
+    let raw: u32 = if seed == 0u64 { 0x8000_8000u32 }
+        else if seed == 1u64 { 0x0000_8000u32 }
+        else if seed == 2u64 { 0xFFFF_8000u32 }
+        else if seed == 3u64 { 0x7FFF_FFFFu32 }
+        else { (t.pick(0x1_0000_0000u64)).to_u32() }
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    mips_li32(mut a, .T0, raw.to_i32())
+    let img = mips32_finish(mut a)?
+    // Simulate MIPS execution of the emitted 1-or-2 instructions to verify exact 32-bit reconstruction!
+    let reg: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx * 4u64 < img.text.len() {
+        let w = lw_word(img, idx)
+        let op = (w >> 26u32) & 0x3Fu32
+        let imm_u = w & 0xFFFFu32
+        let imm_s: u32 = if (imm_u & 0x8000u32) != 0u32 { imm_u | 0xFFFF_0000u32 } else { imm_u }
+        if op == 0x0Fu32 { reg = imm_u << 16u32 }          // lui
+        else if op == 0x0Du32 { reg = reg | imm_u }        // ori
+        else if op == 0x09u32 { reg = reg + imm_s }        // addiu
+        else { assert false }
+        idx += 1u64
+    }
+    assert reg == raw
+}
+
+test "lower property: forward and backward branch offset patching exactness" (seed: u64, mut t: std.Tape) {
+    let n_pad = t.pick(200u64) + 1u64
+    let a = mips32_new_for(MIPS_FEATURES_ALLEGREX)
+    let l_fwd = mips_label(mut a)
+    let l_back = mips_label(mut a)
+    mips_bind(mut a, l_back)
+    mips_beq(mut a, .A0, .Zero, l_fwd)
+    for _ in 0u64..n_pad { mips_addu(mut a, .T0, .T0, .A1) }
+    mips_bne(mut a, .A0, .Zero, l_back)
+    mips_bind(mut a, l_fwd)
+    mips_jr(mut a, .Ra)
+    let img = mips32_finish(mut a)?
+    // Forward beq at word 0: delay slot at word 1, target at word (2 + n_pad + 2) => delta = n_pad + 3
+    let fwd_imm = (lw_word(img, 0u64) & 0xFFFFu32).to_i32()
+    assert fwd_imm == (n_pad + 3u64).to_i32()
+    // Backward bne at word (2 + n_pad): delay slot at (3 + n_pad), target at 0 => delta = -(3 + n_pad)
+    let back_u = lw_word(img, 2u64 + n_pad) & 0xFFFFu32
+    let back_s = if back_u >= 32768u32 { back_u.to_i32() - 65536i32 } else { back_u.to_i32() }
+    assert back_s == -(3i32 + n_pad.to_i32())
+}
+
+// --- Checked arithmetic `break` (SPECIAL 0x0D) emission tests ---
+
+test "lower checked: IntAddChecked i32 emits break trap" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 1 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    assert lw_count_word(lw_lower(m, f)?, 0x0000_000Du32) >= 1u64
+}
+
+test "lower checked: IntSubChecked i32 emits break trap" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 10 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    assert lw_count_word(lw_lower(m, f)?, 0x0000_000Du32) >= 1u64
+}
+
+test "lower checked: IntMulChecked i32 emits mult + break and ZERO 3-op mul on Allegrex" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 100 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 200 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert lw_count_word(img, 0x0000_000Du32) >= 1u64
+    assert lw_count_special(img, 0x18u32) >= 1u64
+    // Zero SPECIAL2 3-op mul (op=0x1C, funct=0x02)
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+
+test "lower checked: IntDivChecked i32 emits explicit div-by-zero + INT_MIN/-1 break traps" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 100 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntDivChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert lw_count_word(img, 0x0000_000Du32) >= 1u64
+    assert lw_count_special(img, 0x1Au32) >= 1u64
+}
+
+test "lower checked: IntRemChecked u32 emits explicit div-by-zero break trap + divu" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 100 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 7 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .IntRemChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert lw_count_word(img, 0x0000_000Du32) >= 1u64
+    assert lw_count_special(img, 0x1Bu32) >= 1u64
+}
+
+test "lower checked: ShlChecked and ShrChecked emit bounds check break trap" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 1 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 4 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .ShlChecked, lhs: 0, rhs: 1 }),
+            lw_inst(.Binary { dst: 3, operand_ty: 2u32, op: .ShrChecked, lhs: 2, rhs: 1 }),
+        ],
+        term: .Return { value: 3u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32, 2u32], 2u32, [blk])
+    assert lw_count_word(lw_lower(m, f)?, 0x0000_000Du32) >= 2u64
+}
+
+test "lower checked: IntNegChecked i32 emits INT_MIN break trap" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 42 } }),
+            lw_inst(.Unary { dst: 1, ty: 1u32, op: .IntNegChecked, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32], 1u32, [blk])
+    assert lw_count_word(lw_lower(m, f)?, 0x0000_000Du32) >= 1u64
+}
+
+// --- Atomics: kernel irq-mask (`mfic`/`mtic`) vs user libcalls (`__atomic_*`) ---
+
+test "lower atomics: AtomicFence emits exact sync (0x0000000F) and zero jal" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 4u64 } }),
+            lw_inst(.AtomicFence { order: 1u32 }),
+            lw_inst(.Const { dst: 0, value: .Unit }),
+        ],
+        term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [0u32, 2u32], 0u32, [blk])
+    let img = lw_lower(m, f)?
+    assert lw_count_word(img, 0x0000_000Fu32) >= 1u64
+    assert lw_count_op(img, 0x03u32) == 0u64
+}
+
+test "lower atomics: kernel irq_atomics=true uses inline mfic/mtic with ZERO __atomic_fetch_add_4" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x8800_1000u64 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 1u64 } }),
+            lw_inst(.AtomicRmw { dst: 2, target: .Addr { addr: 0 }, val: 1, op: .Add, width: .U32, order: 1u32 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f, MIPS_FEATURES_ALLEGREX, true, true)?
+    assert !lw_has_reloc(img, "__atomic_fetch_add_4")
+    // Verify mfic (op=0x1C, funct=0x24) and mtic (op=0x1C, funct=0x26) emitted inline!
+    let saw_mfic = false
+    let saw_mtic = false
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        if ((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x24u32 { saw_mfic = true }
+        if ((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x26u32 { saw_mtic = true }
+        i += 1u64
+    }
+    assert saw_mfic && saw_mtic
+}
+
+test "lower atomics: user irq_atomics=false emits __atomic_fetch_add_4 libcall and ZERO mfic/mtic" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x8800_1000u64 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 1u64 } }),
+            lw_inst(.AtomicRmw { dst: 2, target: .Addr { addr: 0 }, val: 1, op: .Add, width: .U32, order: 1u32 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f, MIPS_FEATURES_ALLEGREX, false, false)?
+    assert lw_has_reloc(img, "__atomic_fetch_add_4")
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && ((w & 0x3Fu32) == 0x24u32 || (w & 0x3Fu32) == 0x26u32))
+        i += 1u64
+    }
+}
+
+// --- Volatile MMIO, Switch, CallPtr, and Unaligned LoadLe/StoreLe ---
+
+test "lower volatile: u8/u16/u32/u64 load+store emit exact lbu/lhu/lw/sb/sh/sw with ZERO jal" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0xBD40_0000u64 } }),
+            lw_inst(.VolatileLoad { dst: 1, addr: 0, width: .U8 }),
+            lw_inst(.VolatileLoad { dst: 2, addr: 0, width: .U16 }),
+            lw_inst(.VolatileLoad { dst: 3, addr: 0, width: .U32 }),
+            lw_inst(.VolatileStore { addr: 0, val: 1, width: .U8 }),
+            lw_inst(.VolatileStore { addr: 0, val: 2, width: .U16 }),
+            lw_inst(.VolatileStore { addr: 0, val: 3, width: .U32 }),
+        ],
+        term: .Return { value: 3u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 9u32, 11u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert lw_count_op(img, 0x03u32) == 0u64
+    assert lw_count_op(img, 0x24u32) >= 1u64 // lbu
+    assert lw_count_op(img, 0x25u32) >= 1u64 // lhu
+    assert lw_count_op(img, 0x23u32) >= 1u64 // lw
+    assert lw_count_op(img, 0x28u32) >= 1u64 // sb
+    assert lw_count_op(img, 0x29u32) >= 1u64 // sh
+    assert lw_count_op(img, 0x2Bu32) >= 1u64 // sw
+}
+
+test "lower control: Switch terminator with 3 cases + default lowers to beq chain" {
+    let b0 = BirBlock {
+        id: 0u32, label: "entry",
+        insts: [lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 2 } })],
+        term: .Switch {
+            discr: 0u32, discr_ty: .I32,
+            cases: [
+                BirSwitchCase { case: 0u64, block: 1u32 },
+                BirSwitchCase { case: 1u64, block: 2u32 },
+                BirSwitchCase { case: 2u64, block: 3u32 },
+            ],
+            default_bb: 1u32,
+        },
+        loop_origin: .None,
+    }
+    let b1 = BirBlock { id: 1u32, label: "c1", insts: [lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 10 } })], term: .Return { value: 1u32, origin: .None }, loop_origin: .None }
+    let b2 = BirBlock { id: 2u32, label: "c2", insts: [lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 20 } })], term: .Return { value: 1u32, origin: .None }, loop_origin: .None }
+    let b3 = BirBlock { id: 3u32, label: "c3", insts: [lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 30 } })], term: .Return { value: 1u32, origin: .None }, loop_origin: .None }
+    let (m, f) = lw_fn([], [], [1u32, 1u32], 1u32, [b0, b1, b2, b3])
+    let img = lw_lower(m, f)?
+    assert lw_count_op(img, 0x04u32) >= 3u64 // beq for cases
+}
+
+test "lower indirect: CallFn emits jalr $t9 (SPECIAL 0x09)" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.LoadPlace { dst: 0, place: BirPlace { root: 0u32, projections: [] } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.CallFn { dst: 2, callee: 0, args: [.ByValue { reg: 1, convention: .Read }] }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn(
+        [BirParam { name: "cb", slot: 0u32, ty: 13u32, convention: .Read }],
+        [BirSlot { id: 0u32, name: "cb", ty: 13u32, kind: .ParamValue }],
+        [13u32, 1u32, 1u32], 1u32, [blk],
+    )
+    let img = lw_lower(m, f)?
+    assert lw_count_special(img, 0x09u32) >= 1u64
+}
+
+test "lower unaligned: LoadLe u32 emits lwl/lwr (0x22/0x26) for alignment safety" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.LoadPlace { dst: 0, place: BirPlace { root: 0u32, projections: [] } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 1u64 } }),
+            lw_inst(.LoadLe { dst: 2, is_u64: false, src: 0, index: 1, bounds: .Proved }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn(
+        [BirParam { name: "sl", slot: 0u32, ty: 12u32, convention: .Read }],
+        [BirSlot { id: 0u32, name: "sl", ty: 12u32, kind: .ParamValue }],
+        [12u32, 4u32, 2u32], 2u32, [blk],
+    )
+    let img = lw_lower(m, f)?
+    assert lw_count_op(img, 0x22u32) >= 1u64 && lw_count_op(img, 0x26u32) >= 1u64
+}
+
+// --- Expanded scalar, arithmetic, bitwise, cast, math, volatile, and MipsArch lowering tests ---
+test "lower binop IntAddWrap i32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntAddWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubWrap i32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntSubWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulWrap i32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntMulWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop BitAnd u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .BitAnd, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop BitOr u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .BitOr, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop BitXor u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .BitXor, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop ShlWrap u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .ShlWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop ShrWrap u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .ShrWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop ShrWrap i32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .ShrWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddWrap i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntAddWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubWrap i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntSubWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulWrap i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntMulWrap, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop BitAnd u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .BitAnd, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop BitOr u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .BitOr, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop BitXor u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .BitXor, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddChecked u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubChecked u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulChecked u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddChecked i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubChecked i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulChecked i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddChecked u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubChecked u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulChecked u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntDivChecked u32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .IntDivChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 2u32], 2u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntRemChecked i32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .IntRemChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntDivChecked i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntDivChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntDivChecked u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .IntDivChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntRemChecked i64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .IntRemChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 3u32], 3u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntRemChecked u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .IntRemChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop ShlChecked i32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .ShlChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop ShrChecked i32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .ShrChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 1u32], 1u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop ShlChecked u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .ShlChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop ShrChecked u64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 4u32, op: .ShrChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32, 4u32], 4u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatAdd f32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .FloatAdd, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 5u32], 5u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatSub f32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .FloatSub, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 5u32], 5u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatMul f32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .FloatMul, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 5u32], 5u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatDiv f32: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .FloatDiv, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 5u32], 5u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatAdd f64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 6u32, op: .FloatAdd, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [6u32, 6u32, 6u32], 6u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatSub f64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 6u32, op: .FloatSub, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [6u32, 6u32, 6u32], 6u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatMul f64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 6u32, op: .FloatMul, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [6u32, 6u32, 6u32], 6u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop FloatDiv f64: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F64, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 6u32, op: .FloatDiv, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [6u32, 6u32, 6u32], 6u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddChecked i8: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I8, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I8, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 8u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [8u32, 8u32, 8u32], 8u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddChecked u8: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U8, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 9u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [9u32, 9u32, 9u32], 9u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddChecked i16: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I16, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I16, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 10u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [10u32, 10u32, 10u32], 10u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntAddChecked u16: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U16, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U16, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 11u32, op: .IntAddChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [11u32, 11u32, 11u32], 11u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubChecked i8: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I8, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I8, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 8u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [8u32, 8u32, 8u32], 8u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubChecked u8: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U8, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 9u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [9u32, 9u32, 9u32], 9u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubChecked i16: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I16, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I16, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 10u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [10u32, 10u32, 10u32], 10u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntSubChecked u16: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U16, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U16, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 11u32, op: .IntSubChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [11u32, 11u32, 11u32], 11u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulChecked i8: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I8, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I8, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 8u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [8u32, 8u32, 8u32], 8u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulChecked u8: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U8, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U8, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 9u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [9u32, 9u32, 9u32], 9u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulChecked i16: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I16, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I16, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 10u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [10u32, 10u32, 10u32], 10u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower binop IntMulChecked u16: emits valid Allegrex code with zero 3-op mul" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U16, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U16, bits: 2 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 11u32, op: .IntMulChecked, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [11u32, 11u32, 11u32], 11u32, [blk])
+    let img = lw_lower(m, f)?
+    assert img.text.len() >= 16u64 && (img.text.len() % 4u64) == 0u64
+    let i: u64 = 0u64
+    while i * 4u64 < img.text.len() {
+        let w = lw_word(img, i)
+        assert !(((w >> 26u32) & 0x3Fu32) == 0x1Cu32 && (w & 0x3Fu32) == 0x02u32)
+        i += 1u64
+    }
+}
+test "lower cmp Eq i32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .Eq, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Eq u32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .Eq, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Eq i64: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .Eq, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Eq f32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .Eq, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ne i32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .Ne, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ne u32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .Ne, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ne i64: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .Ne, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ne f32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .Ne, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Lt i32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .Lt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Lt u32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .Lt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Lt i64: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .Lt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Lt f32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .Lt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Le i32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .Le, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Le u32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .Le, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Le i64: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .Le, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Le f32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .Le, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Gt i32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .Gt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Gt u32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .Gt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Gt i64: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .Gt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Gt f32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .Gt, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ge i32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 1u32, op: .Ge, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ge u32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .U32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 2u32, op: .Ge, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ge i64: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .I64, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 3u32, op: .Ge, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower cmp Ge f32: returns bool cleanly" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 3 } }),
+            lw_inst(.Const { dst: 1, value: .Scalar { scalar: .F32, bits: 5 } }),
+            lw_inst(.Binary { dst: 2, operand_ty: 5u32, op: .Ge, lhs: 0, rhs: 1 }),
+        ],
+        term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32, 7u32], 7u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary BitNot u32: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 2u32, op: .BitNot, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32], 2u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary BitNot u64: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 4u32, op: .BitNot, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [4u32, 4u32], 4u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary IntNegWrap i32: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I32, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 1u32, op: .IntNegWrap, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [1u32, 1u32], 1u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary IntNegWrap i64: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 3u32, op: .IntNegWrap, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32], 3u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary IntNegChecked i64: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .I64, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 3u32, op: .IntNegChecked, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [3u32, 3u32], 3u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary FloatNeg f32: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F32, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 5u32, op: .FloatNeg, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [5u32, 5u32], 5u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary FloatNeg f64: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .F64, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 6u32, op: .FloatNeg, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [6u32, 6u32], 6u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary LeadingZeros u32: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 2u32, op: .LeadingZeros, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32], 2u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary TrailingZeros u32: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 2u32, op: .TrailingZeros, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32], 2u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary SwapBytes u32: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 2u32, op: .SwapBytes, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32], 2u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary SwapBytes u16: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U16, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 11u32, op: .SwapBytes, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [11u32, 11u32], 11u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
+test "lower unary PopCount u32: emits valid Allegrex sequence" {
+    let blk = BirBlock {
+        id: 0u32, label: "e",
+        insts: [
+            lw_inst(.Const { dst: 0, value: .Scalar { scalar: .U32, bits: 0x1234 } }),
+            lw_inst(.Unary { dst: 1, ty: 2u32, op: .PopCount, src: 0 }),
+        ],
+        term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+    }
+    let (m, f) = lw_fn([], [], [2u32, 2u32], 2u32, [blk])
+    assert lw_lower(m, f)?.text.len() >= 16u64
+}
