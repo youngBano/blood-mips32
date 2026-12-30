@@ -74,6 +74,10 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
             triple: "arm64-apple-watchos10.4-simulator",
         },
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android28" },
+        TargetSpecCase { target: MIPSEL_NONE, llvm_target: compiler.LlvmTarget.MipselNone, arch: compiler.TargetArch.Mips32, os: compiler.TargetOsKind.None, obj_format: compiler.ObjFormat.Elf32Mips, env: compiler.ParsedEnv.Wasm, short: "mipsel-none", triple: "mipsel-unknown-none" },
+        TargetSpecCase { target: ALLEGREX_NONE, llvm_target: compiler.LlvmTarget.MipselAllegrexNone, arch: compiler.TargetArch.Mips32, os: compiler.TargetOsKind.None, obj_format: compiler.ObjFormat.Elf32Mips, env: compiler.ParsedEnv.Wasm, short: "allegrex-none", triple: "mipsel-allegrex-none" },
+        TargetSpecCase { target: PSP_MIPS32, llvm_target: compiler.LlvmTarget.MipselPsp, arch: compiler.TargetArch.Mips32, os: compiler.TargetOsKind.PspUser, obj_format: compiler.ObjFormat.Elf32Mips, env: compiler.ParsedEnv.Psp, short: "psp", triple: "mipsel-sony-psp" },
+        TargetSpecCase { target: PSP_KERNEL_MIPS32, llvm_target: compiler.LlvmTarget.MipselPspKernel, arch: compiler.TargetArch.Mips32, os: compiler.TargetOsKind.PspKernel, obj_format: compiler.ObjFormat.Elf32Mips, env: compiler.ParsedEnv.Psp, short: "psp-kernel", triple: "mipsel-sony-psp-kernel" },
     ]
 }
 
@@ -481,7 +485,7 @@ test "all twenty canonical targets differ in equality, ordering, hash, Show, tri
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 20
+    assert all.len() == 24
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti

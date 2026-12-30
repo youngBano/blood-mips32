@@ -900,7 +900,12 @@ priv fn qv2_binary_archived(
     defer {
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
     }
-    if emit_obj && prog.entry is blood.query.BundleEntry.Main { entry_unit, .. } && entry_unit < prog.units.len() {
+    if emit_obj
+        && compiler.target_from_triple(prog.target) is Option.Some(t_llvm)
+        && compiler.target_profile(t_llvm).arch is compiler.TargetArch.Mips32
+        && prog.entry is blood.query.BundleEntry.Main { entry_unit, .. }
+        && entry_unit < prog.units.len()
+    {
         let cu = prog.units[entry_unit]
         let is_export_entry = try {
             let (f, _) = blood.emit.emit_decode_unit_body_only(cu.unit)?

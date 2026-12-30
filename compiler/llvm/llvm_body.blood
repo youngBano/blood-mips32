@@ -272,13 +272,13 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
                 emit_ir0(mut e.out, fe, "  %bbo_~n = call i32 asm sideeffect \"\", \"=r,0,~~{memory}\"(i32 %bbz_~n)\n", n)
                 emit_ir0(mut e.out, fe, "  %bbt_~n = trunc i32 %bbo_~n to i16\n", n)
                 emit_ir1(mut e.out, fe, "  ~0 = bitcast i16 %bbt_~n to half\n", n, d)
-            } else if m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.F32 } {
+            } else if target_profile(c.target).arch is TargetArch.Mips32 && m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.F32 } {
                 let n = fresh_tmp(mut fe)
                 let slot = "%bbf_${n}"
                 c_push_entry_alloca(mut fe, slot, "float", 4u64)
                 emit_ir2(mut e.out, fe, "  store volatile float ~0, ptr ~1, align 4\n", 0, s, slot)
                 emit_ir2(mut e.out, fe, "  ~0 = load volatile float, ptr ~1, align 4\n", 0, d, slot)
-            } else if m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.F64 } {
+            } else if target_profile(c.target).arch is TargetArch.Mips32 && m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.F64 } {
                 let n = fresh_tmp(mut fe)
                 let slot = "%bbd_${n}"
                 c_push_entry_alloca(mut fe, slot, "double", 8u64)

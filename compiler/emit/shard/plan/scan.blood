@@ -470,6 +470,8 @@ priv fn emit_bundle_base_roots(
         }
     }
     let skip_print_rt = prog.entry_abi is compiler.EntryAbi.Library
+        && compiler.target_from_triple(prog.target) is Option.Some(t_llvm)
+        && compiler.target_profile(t_llvm).arch is compiler.TargetArch.Mips32
     for r in prog.runtime {
         if skip_print_rt {
             if blood.link.rt_need_of(r.name) is .Some(need) && blood.link.rt_is_print_need(need) { continue }

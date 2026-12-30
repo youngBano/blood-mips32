@@ -71,7 +71,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--blood", default=".bootstrap/blood-psp.exe")
     ap.add_argument("--std-store", default=".bootstrap/std-store")
-    ap.add_argument("--clang", default=os.environ.get("BLOOD_CC", r"C:\msys64\clang64\bin\clang.exe"))
+    ap.add_argument("--clang", default=os.environ.get("BLOOD_CC") or shutil.which("clang") or "clang")
     args = ap.parse_args()
 
     repo = Path(__file__).resolve().parent.parent

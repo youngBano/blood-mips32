@@ -48,21 +48,16 @@ pub fn std.rt.arg_bytes_at(index: u64) -> Option<std.bytes.Bytes> {
 /// kernel was handed; on Windows (when reading the process command line) it is the WTF-8 bytes of
 /// UTF-16 `GetCommandLineW()`, a lone surrogate kept as its own ill-formed 3-byte sequence.
 /// Never `ENVIRON["_"]`, which names `env` there.
-/// Loads the `index`th C pointer (`char *`) from a native `char **` vector (`argv` or `envp`).
-/// 32-bit targets (`wasm32` tag 3, `psp` tag 4) store 4-byte little-endian pointers; 64-bit targets
-/// store 8-byte pointers.
+/// Loads the `index`th 32-bit C pointer (`char *`) from a native `char **` vector on PSP (os_tag 4).
+/// Guarded at call sites by `std.os.target_os() == 4u8` so 64-bit and wasm targets prune it completely.
 @overflow(trap)
-priv fn rt_load_c_ptr(vec: u64, index: u64) -> u64 {
-    if std.os.target_os() == 3u8 || std.os.target_os() == 4u8 {
-        let off: u64 = index * 4u64
-        let b0: u64 = rt_load_u8(vec, off).to_u64()
-        let b1: u64 = rt_load_u8(vec, off + 1u64).to_u64()
-        let b2: u64 = rt_load_u8(vec, off + 2u64).to_u64()
-        let b3: u64 = rt_load_u8(vec, off + 3u64).to_u64()
-        b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
-    } else {
-        rt_load_u64(vec, index * 8u64)
-    }
+priv fn rt_load_c_ptr32(vec: u64, index: u64) -> u64 {
+    let off: u64 = index * 4u64
+    let b0: u64 = rt_load_u8(vec, off).to_u64()
+    let b1: u64 = rt_load_u8(vec, off + 1u64).to_u64()
+    let b2: u64 = rt_load_u8(vec, off + 2u64).to_u64()
+    let b3: u64 = rt_load_u8(vec, off + 3u64).to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
 }
 
 @overflow(trap)
@@ -73,7 +68,7 @@ pub fn std.rt.arg0_bytes() -> Option<std.bytes.Bytes> {
     let argc: u64 = rt_state_get(std.rt.STATE_ARGC)
     let argv: u64 = rt_state_get(std.rt.STATE_ARGV)
     if argv == 0u64 || argc == 0u64 || argc > 2147483647u64 { return .None }
-    let base: u64 = rt_load_c_ptr(argv, 0u64)
+    let base: u64 = if std.os.target_os() == 4u8 { rt_load_c_ptr32(argv, 0u64) } else { rt_load_u64(argv, 0u64) }
     if base == 0u64 { return .None }
     let len: u64 = provide { std.rt.RtSys } {
         std.rt.RtSys.strlen(std.rt.CStrPtr.Raw { addr: base })
@@ -397,7 +392,7 @@ priv fn rt_env_snapshot_build() -> u64 {
     let data_len: u64 = 0u64
     if env != 0u64 {
         loop (i: u64 = 0u64) {
-            let base: u64 = rt_load_c_ptr(env, i)
+            let base: u64 = if std.os.target_os() == 4u8 { rt_load_c_ptr32(env, i) } else { rt_load_u64(env, i * 8u64) }
             if base == 0u64 { break }
             let len: u64 = provide { std.rt.RtSys } {
                 std.rt.RtSys.strlen(std.rt.CStrPtr.Raw { addr: base })
@@ -438,7 +433,7 @@ priv fn rt_arg_span(index: u64) -> (u64, u64) {
     if argv == 0u64 || index >= count {
         (0u64, 0u64)
     } else {
-        let base: u64 = rt_load_c_ptr(argv, index + 1u64)
+        let base: u64 = if std.os.target_os() == 4u8 { rt_load_c_ptr32(argv, index + 1u64) } else { rt_load_u64(argv, (index + 1u64) * 8u64) }
         if base == 0u64 {
             (0u64, 0u64)
         } else {
@@ -454,7 +449,7 @@ priv fn rt_arg_span(index: u64) -> (u64, u64) {
 @overflow(trap)
 priv fn rt_env_entry(env: u64, index: u64) -> u64 {
     loop (i: u64 = 0) {
-        let entry: u64 = rt_load_c_ptr(env, i)
+        let entry: u64 = if std.os.target_os() == 4u8 { rt_load_c_ptr32(env, i) } else { rt_load_u64(env, i * 8u64) }
         if entry == 0u64 || i == index {
             break entry
         } else {

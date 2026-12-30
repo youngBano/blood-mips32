@@ -450,7 +450,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     push_blame_runtime_for(mut out, link, target)
     push_check_text_writer(mut out, link)
     push_step_global(mut out, mode, target, link)
-    push_rt_trap(mut out, link, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
+    push_rt_trap_for_target(mut out, link, target, RtTrapOptions { unchecked: rt.unchecked_bounds, library: exports, ignore_site: rt.ignore_site })
     let firewall = cdylib_firewall(mode, target)
     let exit_hook = thread_exit_hook(mode, target)
     let state_opts = StateHelperOptions { with_set: true, process: true, attach_arena: exit_hook }

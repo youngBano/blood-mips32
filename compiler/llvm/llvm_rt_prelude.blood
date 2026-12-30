@@ -208,6 +208,17 @@ pub struct RtTrapOptions {
 /// true the `site` word is never turned into a pointer: every trap reports at `@.rt_site` (a native
 /// comptime library, whose sites are folded VM integers).
 pub fn push_rt_trap(mut out: str, link: str, opts: RtTrapOptions) {
+    push_rt_trap_inner(mut out, link, opts, false)
+}
+
+/// Target-aware `@__blood_rt_trap`: on MIPS32 ELF32, embeds `<std.rt>` inline inside `@.rt_site`
+/// to avoid an `R_MIPS_PC32` relocation; all other targets emit the upstream PC-relative `@.rt_site`.
+pub fn push_rt_trap_for_target(mut out: str, link: str, target: LlvmTarget, opts: RtTrapOptions) {
+    let inline_site = target_profile(target).arch is TargetArch.Mips32
+    push_rt_trap_inner(mut out, link, opts, inline_site)
+}
+
+priv fn push_rt_trap_inner(mut out: str, link: str, opts: RtTrapOptions, inline_site: bool) {
     let names = trap_names()
     let arms: str = ""
     let cases: str = ""
@@ -225,7 +236,12 @@ pub fn push_rt_trap(mut out: str, link: str, opts: RtTrapOptions) {
         }
     }
     let fatal_ir: str = if opts.library { "  %is_fatal = icmp slt i8 %kind, 0\n" } else { "" }
-    out.push("@.rt_site = private unnamed_addr constant { i32, i32, [9 x i8] } { i32 8, i32 0, [9 x i8] c\"<std.rt>\\00\" }, align 4\n")
+    if inline_site {
+        out.push("@.rt_site = private unnamed_addr constant { i32, i32, [9 x i8] } { i32 8, i32 0, [9 x i8] c\"<std.rt>\\00\" }, align 4\n")
+    } else {
+        out.push("@.rt_site_name = private unnamed_addr constant [9 x i8] c\"<std.rt>\\00\", align 1\n")
+        out.push("@.rt_site = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.rt_site_name to i64), i64 ptrtoint (ptr @.rt_site to i64)) to i32), i32 0 }, align 4\n")
+    }
     let site_ir: str = if opts.ignore_site { "  %p = getelementptr inbounds i8, ptr @.rt_site, i64 0\n" } else {
         "  %is_null = icmp ule i64 %site, $RT_SITE_CHARGE_ONLY\n  %given = inttoptr i64 %site to ptr\n  %p = select i1 %is_null, ptr @.rt_site, ptr %given\n"
     }

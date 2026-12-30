@@ -845,7 +845,7 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .Fork { step } => c.fork(b, step)?
         .VolatileLoad => fail .Op(.VolatileLoad)
         .VolatileStore => fail .Op(.VolatileStore)
-        .MipsArch => fail .Op(.VolatileLoad)
+        .MipsArch => fail .Op(.MipsArch)
         .HostIo => fail NativeGap.Op(.HostIo)
     }
 }

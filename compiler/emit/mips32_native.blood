@@ -241,6 +241,8 @@ priv fn mips32_can_inline_leaf(cdec: blood.link.DecodedClosed) -> bool {
 
 /// Splice eligible single-block `@inline` / `@inline(always)` leaf wrappers directly into `f`
 /// so hot MMIO/barrier/scalar helpers emit zero `jal` overhead under `--backend=native`.
+/// Returns `true` if at least one call site was inlined, and keeps `f.counted` (`FnOwnership`)
+/// synchronized so post-inline `blood.prove.VerifiedModule.check_unit` verifies the rewritten body.
 priv fn mips32_inline_single_block_leaves(
     ui: u64,
     dec: blood.link.DecodedClosed,
@@ -251,7 +253,10 @@ priv fn mips32_inline_single_block_leaves(
     mut next_def: u32,
     mut m: compiler.BirModule,
     mut f: compiler.BirFunction,
-) {
+) -> bool {
+    let changed = false
+    let added_slots: u64 = 0u64
+    let added_regs: u64 = 0u64
     for bi in 0u64..f.blocks.len() {
         let has_cand = false
         for inst in f.blocks[bi].insts {
@@ -266,8 +271,14 @@ priv fn mips32_inline_single_block_leaves(
             }
         }
         if !has_cand { continue }
+        let old_blk_own: Option<Vec<compiler.InstOwnership>> = match f.counted {
+            Option.Some(cbo) if bi < cbo.blocks.len() => Option.Some(cbo.blocks[bi].insts.clone())
+            _ => Option.None
+        }
         let new_insts: Vec<compiler.BirInst> = Vec.with_capacity<compiler.BirInst>(f.blocks[bi].insts.len() * 2u64)
-        for inst in f.blocks[bi].insts {
+        let new_own: Vec<compiler.InstOwnership> = Vec.with_capacity<compiler.InstOwnership>(f.blocks[bi].insts.len() * 2u64)
+        for ii in 0u64..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
             let inlined = false
             if inst.op is compiler.BirOp.Call { dst, callee, args } {
                 let ci = callee.to_u64()
@@ -303,22 +314,28 @@ priv fn mips32_inline_single_block_leaves(
                                     id: ns,
                                     name: sl.name.clone(),
                                     ty: ty_map[sl.ty.to_u64()],
-                                    kind: sl.kind,
+                                    kind: compiler.BirSlotKind.Local,
                                     pres_local: Option.None,
                                     ownership: sl.ownership,
                                     guarded: sl.guarded,
                                 })
                                 slot_map.push(ns)
+                                added_slots += 1u64
                             }
                             let reg_map: Vec<u32> = Vec.with_capacity<u32>(cf.reg_types.len())
                             for rt in cf.reg_types {
                                 let nr = f.reg_types.len().to_u32()
                                 f.reg_types.push(ty_map[rt.to_u64()])
                                 reg_map.push(nr)
+                                added_regs += 1u64
                             }
+                            let spliced_own: Vec<compiler.InstOwnership> = []
+                            let slot_init: Vec<bool> = Vec.filled<bool>(cf.slots.len(), false)
                             for pi in 0u64..cf.params.len() {
-                                let pslot = slot_map[cf.params[pi].slot.to_u64()]
+                                let pslot_orig = cf.params[pi].slot.to_u64()
+                                let pslot = slot_map[pslot_orig]
                                 let pplace = compiler.BirPlace { root: pslot, projections: [] }
+                                if pslot_orig < slot_init.len() { slot_init[pslot_orig] = true }
                                 match args[pi] {
                                     compiler.BirCallArg.ByValue { reg, .. } => {
                                         new_insts.push(compiler.BirInst {
@@ -328,10 +345,17 @@ priv fn mips32_inline_single_block_leaves(
                                             body_start: inst.body_start,
                                             body_len: inst.body_len,
                                         })
+                                        spliced_own.push(compiler.InstOwnership {
+                                            dead_uses: [],
+                                            single_use_dead: [],
+                                            unused_def: Option.None,
+                                            changes: [compiler.SlotChange { slot: pslot, state: compiler.SlotState.Init }],
+                                        })
                                     }
                                     compiler.BirCallArg.ByPlace { place, .. } => {
                                         let tmp = f.reg_types.len().to_u32()
                                         f.reg_types.push(ty_map[cf.params[pi].ty.to_u64()])
+                                        added_regs += 1u64
                                         new_insts.push(compiler.BirInst {
                                             ownership: Option.None,
                                             origin: inst.origin,
@@ -339,12 +363,24 @@ priv fn mips32_inline_single_block_leaves(
                                             body_start: inst.body_start,
                                             body_len: inst.body_len,
                                         })
+                                        spliced_own.push(compiler.InstOwnership {
+                                            dead_uses: [],
+                                            single_use_dead: [],
+                                            unused_def: Option.None,
+                                            changes: [],
+                                        })
                                         new_insts.push(compiler.BirInst {
                                             ownership: Option.None,
                                             origin: inst.origin,
                                             op: compiler.BirOp.StorePlace { place: pplace, src: tmp },
                                             body_start: inst.body_start,
                                             body_len: inst.body_len,
+                                        })
+                                        spliced_own.push(compiler.InstOwnership {
+                                            dead_uses: [],
+                                            single_use_dead: [],
+                                            unused_def: Option.None,
+                                            changes: [compiler.SlotChange { slot: pslot, state: compiler.SlotState.Init }],
                                         })
                                     }
                                 }
@@ -355,7 +391,8 @@ priv fn mips32_inline_single_block_leaves(
                                 types: ty_map,
                                 defs: def_map,
                             }
-                            for cinst in cf.blocks[0u64].insts {
+                            for cii in 0u64..cf.blocks[0u64].insts.len() {
+                                let cinst = cf.blocks[0u64].insts[cii]
                                 new_insts.push(compiler.BirInst {
                                     ownership: Option.None,
                                     origin: inst.origin,
@@ -363,8 +400,36 @@ priv fn mips32_inline_single_block_leaves(
                                     body_start: inst.body_start,
                                     body_len: inst.body_len,
                                 })
+                                let remapped_io = match cf.counted {
+                                    Option.Some(ccbo) if ccbo.blocks.len() > 0u64 && cii < ccbo.blocks[0u64].insts.len() => {
+                                        let cio = ccbo.blocks[0u64].insts[cii]
+                                        let ch: Vec<compiler.SlotChange> = []
+                                        for sc in cio.changes {
+                                            let su = sc.slot.to_u64()
+                                            if su < slot_init.len() {
+                                                slot_init[su] = !(sc.state is compiler.SlotState.Uninit)
+                                            }
+                                            ch.push(compiler.SlotChange { slot: id_maps.slots[su], state: sc.state })
+                                        }
+                                        compiler.InstOwnership {
+                                            dead_uses: [id_maps.regs[r.to_u64()] for r in cio.dead_uses],
+                                            single_use_dead: [id_maps.regs[r.to_u64()] for r in cio.single_use_dead],
+                                            unused_def: match cio.unused_def {
+                                                Option.Some(r) => Option.Some(id_maps.regs[r.to_u64()])
+                                                Option.None => Option.None
+                                            },
+                                            changes: ch,
+                                        }
+                                    }
+                                    _ => compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+                                }
+                                spliced_own.push(remapped_io)
                             }
                             if cf.blocks[0u64].term is compiler.BirTerminator.Return { value, .. } {
+                                let copy_unused: Option<u32> = match old_blk_own {
+                                    Option.Some(oio) if ii < oio.len() => oio[ii].unused_def
+                                    _ => Option.None
+                                }
                                 new_insts.push(compiler.BirInst {
                                     ownership: Option.None,
                                     origin: inst.origin,
@@ -372,18 +437,76 @@ priv fn mips32_inline_single_block_leaves(
                                     body_start: inst.body_start,
                                     body_len: inst.body_len,
                                 })
+                                spliced_own.push(compiler.InstOwnership {
+                                    dead_uses: [],
+                                    single_use_dead: [],
+                                    unused_def: copy_unused,
+                                    changes: [],
+                                })
+                            }
+                            for si in 0u64..slot_init.len() {
+                                if slot_init[si] {
+                                    let ns = id_maps.slots[si]
+                                    new_insts.push(compiler.BirInst {
+                                        ownership: Option.None,
+                                        origin: inst.origin,
+                                        op: compiler.BirOp.DropSlot { slot: ns },
+                                        body_start: inst.body_start,
+                                        body_len: inst.body_len,
+                                    })
+                                    spliced_own.push(compiler.InstOwnership {
+                                        dead_uses: [],
+                                        single_use_dead: [],
+                                        unused_def: Option.None,
+                                        changes: [compiler.SlotChange { slot: ns, state: compiler.SlotState.Uninit }],
+                                    })
+                                }
+                            }
+                            if old_blk_own is Option.Some(oio) && ii < oio.len() {
+                                let orig_io = oio[ii]
+                                if spliced_own.len() > 0u64 {
+                                    for r in orig_io.dead_uses { spliced_own[0u64].dead_uses.push(r) }
+                                    for r in orig_io.single_use_dead { spliced_own[0u64].single_use_dead.push(r) }
+                                    for sc in orig_io.changes { spliced_own[0u64].changes.push(sc) }
+                                }
+                                for sio in spliced_own { new_own.push(sio.clone()) }
                             }
                             inlined = true
+                            changed = true
                         }
                     }
                 }
             }
             if !inlined {
                 new_insts.push(inst.clone())
+                if old_blk_own is Option.Some(oio) && ii < oio.len() {
+                    new_own.push(oio[ii].clone())
+                }
             }
         }
         f.blocks[bi].insts = new_insts
+        if f.counted is Option.Some(cbo) && bi < cbo.blocks.len() && old_blk_own is Option.Some {
+            let cbo_mut = cbo.clone()
+            cbo_mut.blocks[bi].insts = new_own
+            f.counted = Option.Some(cbo_mut)
+        }
     }
+    if changed && f.counted is Option.Some(cbo) {
+        let cbo_mut = cbo.clone()
+        for _ in 0u64..added_slots {
+            cbo_mut.slots.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+        }
+        for _ in 0u64..added_regs {
+            cbo_mut.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+        }
+        for bi in 0u64..cbo_mut.blocks.len() {
+            for _ in 0u64..added_slots {
+                cbo_mut.blocks[bi].entry.push(compiler.SlotState.Uninit)
+            }
+        }
+        f.counted = Option.Some(cbo_mut)
+    }
+    changed
 }
 
 /// Emit a complete ELF32 MIPS `.o` directly from `prog` for `target` without Clang/LLVM.
@@ -648,9 +771,24 @@ pub fn emit_mips32_native_object(prog: blood.query.ClosedBundle, target: compile
             if fen.def >= next_def { next_def = fen.def + 1u32 }
         }
         let fn_to_lower = dec.function.clone()
-        mips32_inline_single_block_leaves(ui, dec, decoded, unit_idx_by_id, all_nominals, mut def_by_lid, mut next_def, mut m, mut fn_to_lower)
-        for _ in 0u64..next_def.to_u64() {
-            m.refs.push(compiler.BirRef.Layout { id: compiler.LayoutHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 } })
+        let inlined_any = mips32_inline_single_block_leaves(ui, dec, decoded, unit_idx_by_id, all_nominals, mut def_by_lid, mut next_def, mut m, mut fn_to_lower)
+        for ri in 0u64..next_def.to_u64() {
+            let ref_entry = if ri < dec.refs.len() && dec.refs[ri] is Option.Some(blood.link.DefRef.Unit { .. }) {
+                compiler.BirRef.Callee { sym: compiler.SymbolHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 } }
+            } else {
+                compiler.BirRef.Layout { id: compiler.LayoutHash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 } }
+            }
+            m.refs.push(ref_entry)
+        }
+        if inlined_any {
+            try {
+                let vm = blood.prove.VerifiedModule.new_prepack(m)?
+                vm.check_unit(fn_to_lower)?
+            } catch {
+                blood.prove.BirFault { block, inst, .. } => {
+                    fail EmitFault.BodyGap { item: sym.clone(), reason: "mips32 post-inline verify_bir failed at bb=$block inst=$inst" }
+                }
+            }
         }
         // Target-gated SIMD/crypto fast-paths are unreachable on MIPS32 (`CpuHas` == 0);
         // emit a minimal trap stub instead of laying out dead SIMD vector registers.

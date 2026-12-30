@@ -8,7 +8,7 @@ pub enum NativeOpGap {
     FloatToIntCast, Fork, HostIo, IntBinary, IntCast, IntClmul, CompressBits, ExpandBits, Crc32cRawU64,
     IntFloatNeg, IntToFloatCast, MonotonicNs, NoTlsProvider,
     PerfCounter, QuoteDef, RecursiveFieldRuntime, RtFreeGuarded, RtTrap, SiteHere, StrConcat, StrFromChar,
-    BufPushWithinCap, StrFromUtf8Unchecked, StrPush, StrSlice, TestCheckRuntime, VolatileLoad, VolatileStore, VolatileZero, WallNs
+    BufPushWithinCap, StrFromUtf8Unchecked, StrPush, StrSlice, TestCheckRuntime, VolatileLoad, VolatileStore, VolatileZero, WallNs, MipsArch
 }
 
 @derive(Copy, Eq)
@@ -114,6 +114,7 @@ pub fn NativeOpGap.text(r: NativeOpGap) -> str {
         .VolatileStore => "VolatileStore"
         .VolatileZero => "VolatileZero"
         .WallNs => "WallNs"
+        .MipsArch => "MipsArch"
     }
 }
 

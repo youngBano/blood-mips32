@@ -20,6 +20,57 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
 > The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
 
+## `blood-mips32` Fork (MIPS32 / Sony PSP Allegrex)
+
+This repository is a public fork of [`anomalyco/blood`](https://github.com/anomalyco/blood) adding first-class **32-bit little-endian MIPS32 / Sony PSP Allegrex** compilation—both a **non-LLVM native MIPS32/Allegrex backend** (`--backend=native`) and an **LLVM differential oracle** (`--backend=llvm`)—while maintaining strict upstream isolation and zero regressions on `x86_64`, `aarch64`, and `wasm32`.
+
+See upstream RFC discussion: [anomalyco/blood#12551](https://github.com/anomalyco/blood/issues/12551).
+
+### Targets & Five-Axis Architecture
+
+The target implementation separates ISA, CPU features, ABI, object format, and OS/privilege mode cleanly (`compiler/codegen/target_profile.blood`):
+
+| Target / Alias | CPU Features | ABI / Object | OS / Output |
+|---|---|---|---|
+| `mipsel-unknown-none` (`mipsel-none`) | Generic MIPS32r2 (`mul`, full COP1, `ll`/`sc`) | O32 / `Elf32Mips` (`SHT_REL`) | Bare-metal ELF32 (no PRX) |
+| `mipsel-allegrex-none` (`allegrex-none`) | Allegrex (`-single-float`, no 3-op `mul`, `-G0`, `min`/`max`/`wsbw`/`bitrev`, `cache`/`sync`/CP0/`mfic`/`mtic`) | O32 / `Elf32Mips` (`SHT_REL`) | Flat bare-metal KSEG0 ELF32 (no PRX) |
+| `mipsel-sony-psp` (`psp`) | Allegrex + VFPU (`max_atomic_width = 0`) | O32 / `Elf32Mips` (`SHT_REL`) | PSP User-mode PRX ELF32 (`ld.lld -m elf32ltsmip`) |
+| `mipsel-sony-psp-kernel` (`psp-kernel`) | Allegrex + privileged CP0 / `mfic` / `mtic` | O32 / `Elf32Mips` (`SHT_REL`) | PSP Kernel-mode PRX ELF32 |
+
+### Key Capabilities in This Fork
+
+- **OS-agnostic native MIPS32/Allegrex backend:** Direct BIR-to-ELF32 lowering and encoding in [`compiler/asm/mips32.blood`](compiler/asm/mips32.blood), [`compiler/asm/lower_mips32.blood`](compiler/asm/lower_mips32.blood), and [`compiler/asm/obj_elf32_mips.blood`](compiler/asm/obj_elf32_mips.blood) with zero `clang`/LLVM involvement under `--backend=native`.
+- **Bare-metal & microkernel Layer 1 primitives:** `std.arch.mips32` inline volatile MMIO (`usize` single-register O32 addresses), `sync()`, `cache_op` / `hazard_barrier`, privileged CP0 (`mfc0`/`mtc0`/`eret`) & Allegrex `mfic`/`mtic`, `.S` companion assembly support, `@align(N)` / `@section(".name")` / `@used` on `const`, and declarative `@import_stub("Lib", 0xNID)` PRX section emission.
+- **Zero-`libgcc` / zero-`libm` pure-Blood O32 runtime:** Soft-FP64, O32 IEEE-754 math, 64-bit integer div/mod/shifts, `mem*`, and single-core interrupt-masked atomics in [`runtime/psp_blood/`](runtime/psp_blood/).
+- **Strict 3-layer separation:** Core compiler & minimal 17-NID bootstrap PAL live here (`blood-mips32`); full Sony hardware SDK & `EBOOT.PBP` packager live in sibling `blood-psp`; 100% safe VRAM terminal lives in sibling `blood-psp-term`.
+
+### Quick Commands
+
+```sh
+# Emit a native Allegrex ELF32 object (zero LLVM/Clang)
+blood build examples/c-library/main.blood --target psp --backend=native --emit=obj -o out.o
+
+# Emit via LLVM oracle for differential parity checks
+blood build examples/c-library/main.blood --target psp --backend=llvm --emit=obj -o out.llvm.o
+
+# Audit ELF32 relocations, O32 ABI flags, forbidden Allegrex/FPU opcodes, and section alignment
+python tools/psp_elf_audit.py --report-allegrex-ops out.o
+
+# Run static upstream-integrity & cross-target leak checks (0 leaks across x64/arm64/wasm32)
+python tools/audit_upstream_integrity.py
+
+# Run upstream-vs-fork differential test matrix & cross-target LLVM IR diff (requires ~/repo/blood)
+python tools/diff_upstream_targets.py --mode fast
+
+# Run Sprint A bare-metal MMIO / cache / CP0 / privilege-gating verification
+python tools/verify_sprint_a.py
+
+# Run 11-case starter parity audit (native + LLVM = 22 objects)
+python tools/test_psp.py --backend both --audit-only
+```
+
+---
+
 Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
 - **Incremental checks.** `blood check` reuses earlier results, and `blood test` skips tests whose results can't have changed. In Blood's own 3.6 million lines, checking a one-line change to a compiler function took about 0.2 seconds.
