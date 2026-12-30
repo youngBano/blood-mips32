@@ -31,7 +31,7 @@ namespace blood.drive;
 /// calls a counted `std` function without holding a scheduler/runtime spinlock, terminal
 /// transaction lock, or wake/firing pin. Each group records its exact state on a recoverable
 /// `_longjmp` (which does not run `defer`).
-priv const ALLOWED_COUNTED_EDGES: [(str, str); 97] = [
+priv const ALLOWED_COUNTED_EDGES: [(str, str); 96] = [
     // Rescue-thread and Clotmon telemetry (outside `POOL_SPAWN_LOCK_OFF`).
     ("std.rt.ClotmonState.controller_step", "std.u64.saturating_add"),
     ("std.rt.ClotmonState.tick", "std.u64.saturating_add"),
@@ -68,7 +68,6 @@ priv const ALLOWED_COUNTED_EDGES: [(str, str); 97] = [
     ("std.rt.total_os_threads_max_for_pids", "std.os.nproc_soft_limit"),
     // Pure formatting/arithmetic helpers outside runtime locks.
     ("std.rt.divmod_u128", "std.u64.div_rem_wide"),
-    ("std.rt.rt_lossy_decode", "std.bytes.to_str"),
     // `POLL_ATTACH` branch only: first-use attach from `wait_poll_cell` before `wait_register`,
     // holding no `WAKE_INFLIGHT_ONE`, `wn.firing_a`, or `IoSlot` firing pin.
     ("std.rt.poll_wake_dispatch", "std.sys.poll_cancel_cell"),
@@ -459,7 +458,7 @@ pub fn main() -> u64 {
 @timeout(secs: 240)
 test "resolved BIR edges: std UncountedBody units only call allowlisted counted helpers" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let saved_env = bp_save_env(["BLOOD_STD_STORE", "B2_STD_STORE"])
+        let saved_env = bp_save_env(["BLOOD_STD_STORE"])
         defer { bp_restore_env(saved_env) }
         blood.drive_core.host_set_knob("STD_STORE", "0")
 
@@ -811,7 +810,7 @@ int main(int argc, char **argv) {
 test "cdylib: term_exit_write_bounded step-budget exhaustion never strands TE_OFF_LOCK" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         if !std.os.linux() { return }
-        let saved_env = bp_save_env(["BLOOD_STD_STORE", "B2_STD_STORE"])
+        let saved_env = bp_save_env(["BLOOD_STD_STORE"])
         defer { bp_restore_env(saved_env) }
         blood.drive_core.host_set_knob("STD_STORE", "0")
 

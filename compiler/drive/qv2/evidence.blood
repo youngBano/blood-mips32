@@ -112,7 +112,8 @@ priv fn qv2_refusal(
 
 /// Decode once per refused definition, then render each independent diagnosis.
 priv fn qv2_diagnostic_groups(issue: blood.query.QueryIssue) -> Option<Vec<blood.drive_core.Fault>> {
-    let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of()) ?? return .None
+    let fault = blood.query.decode_answer<blood.drive_core.Fault>(issue.fault.view_of())
+        ?? return .None
     .Some(blood.diag.diagnostic_groups(move fault))
 }
 
@@ -825,7 +826,7 @@ priv fn qv2_catalog_lazy_collect<T>(
 }
 
 /// Reads only the non-skipped files' declaration names from a lazily mapped `checkout.pack` v8 and
-/// its `checkout.index` v4 sidecar so `--json` bare-check edits do not eagerly unpack and hash
+/// its `checkout.index` v5 sidecar so `--json` bare-check edits do not eagerly unpack and hash
 /// skipped `std` declarations when `checkout_edit` left `decls` empty. Returns `.None` on any
 /// unmapped/missing/corrupt sidecar, unskipped mounted package, unnameable/empty path, pathless
 /// index row, or mismatched metadata so the caller falls back to `checkout_directory_in`.

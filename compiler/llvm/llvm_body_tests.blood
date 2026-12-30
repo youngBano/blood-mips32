@@ -574,10 +574,44 @@ test "LocateMode.Strip collapses trap sites and blame refs across caller, leaf, 
     assert std.text.count(exp_ir, "@.fn_") == std.text.count(exp_ir, "@.fn_anon")
     assert std.text.count(exp_ir, "@.site_") == std.text.count(exp_ir, "@.site_anon")
 
-    let wasm_ir = emit_fn_unit(UnitInput { target: "wasm32-unknown-unknown", locate: LocateMode.Strip, rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32Unknown), ..base_in })?
-    assert wasm_ir.contains("@.site_anon = private unnamed_addr constant { i32, i32, [2 x i8] } { i32 8, i32 -1, [2 x i8] c\"?\\00\" }, align 4")
-    assert std.text.count(wasm_ir, "@.site_") == std.text.count(wasm_ir, "@.site_anon")
+    let wasi_ir = emit_fn_unit(UnitInput { target: "wasm32-wasip1", locate: LocateMode.Strip, rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32Wasi), ..base_in.clone() })?
+    assert wasi_ir.contains("@.site_anon = private unnamed_addr constant { i32, i32, [2 x i8] } { i32 8, i32 -1, [2 x i8] c\"?\\00\" }, align 4")
+    assert !wasi_ir.contains("_id(i32 ")
+
+    let wasm_ir = emit_fn_unit(UnitInput { target: "wasm32-unknown-unknown", locate: LocateMode.Strip, rt_decls: runtime_decls_for_target(RtMode.Program, LlvmTarget.Wasm32Unknown), ..base_in.clone() })?
+    assert !wasm_ir.contains("@.site_") && !wasm_ir.contains("call void @__blood_blame")
+    assert wasm_ir.contains("call void @__blood_trap_division_by_zero_id(i32 0, i32 -1) #1")
+    assert wasm_ir.contains("call void @__blood_trap_requires_violation_id(i32 0, i32 -1) #1")
+    assert !wasm_ir.contains("${wasm_compact_fn_id(caller_syms.blame_sym.raw)}")
+    assert !wasm_ir.contains("${wasm_compact_fn_id(leaf_syms.blame_sym.raw)}")
     assert std.text.count(wasm_ir, "@.fn_") == std.text.count(wasm_ir, "@.fn_anon")
+
+    let site_fn = BirFunction {
+        export_name: Option.Some("strip_site_fn"),
+        params: [], slots: [], reg_types: [u64_ty],
+        blocks: [BirBlock {
+            id: 0u32, label: "entry",
+            insts: [BirInst { origin: Option.Some(0u32), op: BirOp.SiteHere { dst: 0u32 }, body_start: 0, body_len: 0 }],
+            term: BirTerminator.Return { value: 0u32, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        counted: Option.Some(FnOwnership { regs: [no_rc], slots: [], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: [InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }] }] }),
+        ..base_in.function.clone()
+    }
+    let site_ir = emit_fn_unit(UnitInput { target: "wasm32-unknown-unknown", locate: LocateMode.Strip, rt_mode: RtMode.Library, function: site_fn, callees: [], leaves: [], rt_decls: runtime_decls_for_target(RtMode.Library, LlvmTarget.Wasm32Unknown), ..base_in })?
+    assert site_ir.contains("= add i64 0, 1\n") && !site_ir.contains("@.site_")
+    assert site_ir.contains("@__blood_last_trap_ptr")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let hdr = target_header(LlvmTarget.Wasm32Unknown, "wasm32-unknown-unknown")
+        let wasm_mod = "${hdr}${wasm_ir}"
+        let site_mod = "${hdr}${site_ir}"
+        assert ir_judge_triple(wasm_mod) == "wasm32-unknown-unknown"
+        assert ir_judge_triple(site_mod) == "wasm32-unknown-unknown"
+        ir_judge(cc, "strip_compact_wasm", wasm_mod)?
+        ir_judge(cc, "strip_compact_wasm_site", site_mod)?
+    } }
 }
 
 priv struct TailFailSpec {
@@ -1678,9 +1712,12 @@ test "emit_fn_unit lowers exhaustive fieldless default-repr enum switch default 
     }
 }
 
+@derive(Copy)
+priv enum NicheSwitchMode { ResultCall, PlaceTag, LoadTag, CrossBlock }
+
 priv fn niche_sw_wire(
     variants: Vec<BirVariantDef>, cases: Vec<BirSwitchCase>, default_bb: u32,
-    as_result: bool, via_place: bool, cross_block: bool,
+    mode: NicheSwitchMode,
 ) -> BirWire {
     let m = empty_module()
     m.refs = [tcallee(0x7F01), tlayout(0x7F11), tcallee(0x7F02)]
@@ -1693,27 +1730,22 @@ priv fn niche_sw_wire(
     let ed = BirEnumDef { def: 1u32, variants: variants.clone(), group: [] }
     m.enums = [ed.clone()]
     let p = BirPlace { root: 0u32, projections: [] }
-    let head_insts: Vec<BirInst> = if as_result {
-        let call = ir_probe_inst(BirOp.Call { dst: 0u32, callee: 2u32, args: [] })
-        let tag = ir_probe_inst(BirOp.ExtractEnumTag { dst: 1u32, enum_hash: 1u32, src: 0u32 })
-        [call, tag]
-    } else if via_place {
-        [ir_probe_inst(BirOp.ReadRecTag { dst: 1u32, enum_hash: 1u32, place: p })]
-    } else {
-        let load = BirInst {
-            origin: Option.None,
-            op: BirOp.LoadPlace { dst: 0u32, place: p.clone() },
-            body_start: 0, body_len: 0,
-            ownership: Option.Some(OwnershipOp.Copy { dst: 0u32, access: BirMem.Root { at: p } }),
-        }
-        let tag = ir_probe_inst(BirOp.ExtractEnumTag { dst: 1u32, enum_hash: 1u32, src: 0u32 })
-        [load, tag]
+    let head_insts: Vec<BirInst> = match mode {
+        .ResultCall => [
+            ir_probe_inst(BirOp.Call { dst: 0u32, callee: 2u32, args: [] }),
+            ir_probe_inst(BirOp.ExtractEnumTag { dst: 1u32, enum_hash: 1u32, src: 0u32 }),
+        ]
+        .PlaceTag => [ir_probe_inst(BirOp.ReadRecTag { dst: 1u32, enum_hash: 1u32, place: p })]
+        .LoadTag | .CrossBlock => [
+            ir_probe_copy_load(0u32, p),
+            ir_probe_inst(BirOp.ExtractEnumTag { dst: 1u32, enum_hash: 1u32, src: 0u32 }),
+        ]
     }
     let sw = BirTerminator.Switch {
         discr: 1u32, discr_ty: BirScalar.U8, cases: cases.clone(), default_bb,
     }
     let blocks: Vec<BirBlock> = Vec.new()
-    if cross_block {
+    if mode is .CrossBlock {
         blocks.push(quiet_block(0u32, head_insts, BirTerminator.Jump { target: 4u32 }))
     } else {
         blocks.push(quiet_block(0u32, head_insts, sw))
@@ -1725,7 +1757,7 @@ priv fn niche_sw_wire(
             value: r, origin: Option.None,
         }))
     }
-    if cross_block {
+    if mode is .CrossBlock {
         blocks.push(quiet_block(4u32, [], sw))
     }
     let no_rc = RcFlags { borrowed: false, needs_zero: false }
@@ -1752,7 +1784,7 @@ priv fn niche_sw_wire(
         }),
     }
     m.functions.push(BirFunctionEntry { def: 0u32, function: f })
-    if as_result {
+    if mode is .ResultCall {
         let stub = BirFunction {
             def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
             params: [], return_type: 5u32, slots: [], reg_types: [], blocks: [],
@@ -1783,7 +1815,7 @@ test "emit_fn_unit switches directly on raw niche word for 3+ variant niche enum
             BirSwitchCase { case: 1u64, block: 2u32 },
         ]
         let ir_a = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_dv2, c01, 3u32, true, false, false), [],
+            niche_sw_wire(v_dv2, c01, 3u32, .ResultCall), [],
         )?)?
         assert ir_a.contains("switch i64 %rrt_") && !ir_a.contains("switch i8 ")
         assert ir_a.contains(", label %bb_3 [\n    i64 -2, label %bb_1\n    i64 -1, label %bb_2\n")
@@ -1793,7 +1825,7 @@ test "emit_fn_unit switches directly on raw niche word for 3+ variant niche enum
         // 1-arm Result switch (E1 merges into default bb_2): uses reserved ColdEdge.Then (!0).
         let c0: Vec<BirSwitchCase> = [BirSwitchCase { case: 0u64, block: 1u32 }]
         let ir_b = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_dv2, c0, 2u32, true, false, false), [],
+            niche_sw_wire(v_dv2, c0, 2u32, .ResultCall), [],
         )?)?
         assert ir_b.contains(", label %bb_2 [\n    i64 -2, label %bb_1\n  ], !prof !0\n")
         ir_judge(cc, "niche_sw_dv2_one_arm", ir_b)?
@@ -1805,7 +1837,7 @@ test "emit_fn_unit switches directly on raw niche word for 3+ variant niche enum
             variant("E2", [], no_ranges()),
         ]
         let ir_c = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_dv0, c0, 2u32, true, false, false), [],
+            niche_sw_wire(v_dv0, c0, 2u32, .ResultCall), [],
         )?)?
         assert ir_c.contains(", label %bb_1 [\n    i64 -2, label %bb_2\n    i64 -1, label %bb_2\n")
         assert ir_c.contains("], !prof !{!\"branch_weights\", i32 10000, i32 1, i32 1}")
@@ -1813,14 +1845,14 @@ test "emit_fn_unit switches directly on raw niche word for 3+ variant niche enum
 
         // dv=0 with E2 sharing Ok's target (1 emitted arm, ok_in_def): ColdEdge.Else (!1).
         let ir_d = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_dv0, c01, 1u32, true, false, false), [],
+            niche_sw_wire(v_dv0, c01, 1u32, .ResultCall), [],
         )?)?
         assert ir_d.contains(", label %bb_1 [\n    i64 -2, label %bb_2\n  ], !prof !1\n")
         ir_judge(cc, "niche_sw_dv0_one_err", ir_d)?
 
         // ReadRecTag (no !prof) also switches directly on the loaded raw word.
         let ir_p = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_dv2, c01, 3u32, false, true, false), [],
+            niche_sw_wire(v_dv2, c01, 3u32, .PlaceTag), [],
         )?)?
         assert ir_p.contains("switch i64 %rrt_") && !ir_p.contains("switch i8 ")
         assert !ir_p.contains("], !prof")
@@ -1828,7 +1860,7 @@ test "emit_fn_unit switches directly on raw niche word for 3+ variant niche enum
 
         // Cross-block tag read does not reuse block_niche_tags (cleared at each block start).
         let ir_x = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_dv2, c01, 3u32, false, false, true), [],
+            niche_sw_wire(v_dv2, c01, 3u32, .CrossBlock), [],
         )?)?
         assert ir_x.contains("switch i8 ") && !ir_x.contains("switch i64 %rrt_")
         ir_judge(cc, "niche_sw_cross_block", ir_x)?
@@ -1839,7 +1871,7 @@ test "emit_fn_unit switches directly on raw niche word for 3+ variant niche enum
             variant("Some", fields([("s", 4u32)]), no_ranges()),
         ]
         let ir_o = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_opt, c0, 2u32, false, false, false), [],
+            niche_sw_wire(v_opt, c0, 2u32, .LoadTag), [],
         )?)?
         assert ir_o.contains("switch i8 ") && !ir_o.contains("switch i64 %rrt_")
         ir_judge(cc, "niche_sw_two_variant", ir_o)?
@@ -1858,7 +1890,7 @@ test "emit_fn_unit switches directly on raw niche word for 3+ variant niche enum
             BirSwitchCase { case: 1u64, block: 2u32 },
         ]
         let ir_s = emit_fn_unit(ir_probe_unit(
-            niche_sw_wire(v_sc, c_sc, 3u32, false, false, false), [],
+            niche_sw_wire(v_sc, c_sc, 3u32, .LoadTag), [],
         )?)?
         assert ir_s.contains(", label %bb_3 [\n    i8 0, label %bb_1\n    i8 1, label %bb_2\n  ]\n")
         assert !ir_s.contains("switch i8 %r_1,")

@@ -15,7 +15,7 @@ namespace blood.drive
 
 priv const REWRITE_TEMP_PREFIX: str = ".blood-rewrite"
 priv const REWRITE_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024
-priv const FLIP_VISIBILITY_DISABLED: str = "pass `flip-visibility` is disabled until the private-by-default cutover"
+priv const STRIP_PRIV_DISABLED: str = "pass `strip-priv` is disabled until the private-by-default cutover"
 
 @derive(std.Json)
 priv struct RewriteFileJson {
@@ -531,9 +531,7 @@ priv fn rewrite_process_file(
     let edit_count: u64 = 0
     match take_planned_file(mut rewrite_plan, rel, snap.text) {
         .Ok(.Some(planned)) => {
-            for note in planned.notes {
-                sweep.notes.push(to_note_json(rel, snap.text, note))
-            }
+            push_file_notes_json(mut sweep.notes, rel, snap.text, planned.notes.view_of(), fmt)
             if planned.edits.len() > 0 {
                 edit_count += planned.edits.len()
                 match (try blood.rewrite.apply_span_edits(snap.text, move planned.edits)) {
@@ -852,14 +850,31 @@ priv fn append_notes_text(mut out: str, notes: [RewriteNoteJson]) {
     if notes.len() == 0 { return }
     if out.len() > 0 { out.push("\n") }
     out.push("notes (not edited automatically):\n")
-    for n in notes {
-        let sp = k2_sanitize_terminal_text(n.path.clone(), false)
-        let sm = k2_sanitize_terminal_text(n.message.clone(), false)
-        if n.symbol != "" {
-            let ss = k2_sanitize_terminal_text(n.symbol.clone(), false)
-            out.push("  $sp:${n.line}:${n.col}: $ss: $sm\n")
+    let group_idx: std.BTreeMap<NoteGroupKey, u64> = std.BTreeMap.new()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..notes.len() {
+        let key = NoteGroupKey { symbol: notes[i].symbol.clone(), message: notes[i].message.clone() }
+        match group_idx.get_cloned(key) {
+            .Some(gi) => groups[gi].push(i)
+            .None => {
+                group_idx.insert(move key, groups.len())
+                groups.push([i])
+            }
+        }
+    }
+    for sites in groups {
+        let head = notes[sites[0]]
+        let sm = k2_sanitize_terminal_text(head.message.clone(), false)
+        if head.symbol != "" {
+            let ss = k2_sanitize_terminal_text(head.symbol.clone(), false)
+            out.push("  $ss: $sm\n")
         } else {
-            out.push("  $sp:${n.line}:${n.col}: $sm\n")
+            out.push("  $sm\n")
+        }
+        for ni in sites {
+            let n = notes[ni]
+            let sp = k2_sanitize_terminal_text(n.path.clone(), false)
+            out.push("    $sp:${n.line}:${n.col}\n")
         }
     }
 }
@@ -974,8 +989,8 @@ priv fn run_rewrite_profiled(
         }
         .To => ()
     }
-    if passes.contains(.FlipVisibility) {
-        return rewrite_error("usage", FLIP_VISIBILITY_DISABLED, fmt, 2)
+    if passes.contains(.StripPriv) {
+        return rewrite_error("usage", STRIP_PRIV_DISABLED, fmt, 2)
     }
     let root = match opts.root_override {
         .Some(dir) => dir.clone()
@@ -1004,8 +1019,8 @@ priv fn run_rewrite_profiled(
             .Err((kind, msg, code)) => return rewrite_error(kind, msg, fmt, code)
         }
         retired_policy = .OverlayExternal { allow_absent_std_dest: rel_plan.allow_absent_std_dest }
-        if rel_plan.passes.contains(.FlipVisibility) {
-            return rewrite_error("usage", FLIP_VISIBILITY_DISABLED, fmt, 2)
+        if rel_plan.passes.contains(.StripPriv) {
+            return rewrite_error("usage", STRIP_PRIV_DISABLED, fmt, 2)
         }
         passes = move rel_plan.passes
         pin_plan = move rel_plan.pin_plan
@@ -1098,7 +1113,7 @@ priv fn run_rewrite_profiled(
             return err
         }
         strip_excluded_files(mut discovered.program, root, exclude_id)
-        let check_program: Option<blood.drive_core.PkgProgram> = if want_check {
+        let check_program: Option<blood.drive_core.PkgProgram> = if want_check || want_rename {
             .Some(if want_rename {
                 discovered.program.clone()
             } else {
@@ -1128,6 +1143,20 @@ priv fn run_rewrite_profiled(
         } else {
             RewritePlan { digests: std.BTreeMap.new(), files: std.BTreeMap.new(), blocked: [], notes: [] }
         }
+        if want_rename && rp.blocked.len() == 0 && loaded is .Some(lm) && has_open_dot_notes(rp) {
+            let dot_prog: Option<blood.drive_core.PkgProgram> = if want_check {
+                check_program.clone()
+            } else {
+                std.mem.replace(mut check_program, .None)
+            }
+            match move dot_prog {
+                .Some(dp) => if refine_open_dot_notes(
+                    mut disk, root, move dp, lm.migration, filters.view_of(), opts, fmt, mut rp, mut prof,
+                ) is .Err(err) { return err }
+                .None => ()
+            }
+        }
+        if !want_check { check_program = .None }
         match move check_program {
             .Some(cprog) if rp.blocked.len() == 0 => {
                 if rp.retired_remaining {
@@ -1326,7 +1355,8 @@ priv fn run_rewrite_profiled(
 }
 
 /// Execute `blood rewrite` (`StorePolicy.NoStore`; self-opens an existing workspace store
-/// read-only only when `.Replace` or `leading-dot` runs, falling back to a scratch store).
+/// read-only only when `.Replace`, `leading-dot`, or open-dot note filtering runs, falling back
+/// to a scratch store).
 priv fn exec_rewrite(
     mut disk: blood.drive_core.Disk,
     inv: CliInvocation,

@@ -13,6 +13,8 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
 | [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend and incremental-vs-fresh differential fuzzer |
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
+| [`mcp-conformance/`](mcp-conformance/) | MCP server and client harness for `@modelcontextprotocol/conformance` |
+| [`mutants/`](mutants/) | Standalone curated semantic mutation-testing catalog and runner (`mutants.main`) |
 | [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers |
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
@@ -23,7 +25,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 ## CI, hygiene & ratchet baselines
 
 - Repo hygiene, folder-shape, silent-clone, symbol, and zero-compatibility gates live in [`apps/bdev/`](../apps/bdev/) (`blood-dev kaizen`).
-- `ci-select-compiler-tests.sh` (`ci-select-compiler-tests-test.sh`), `ci-host-test-inputs.tsv` — scoped CI compiler test selection
+- `ci-host-test-inputs.tsv` - host-level and mandatory deep/cross-platform test roots read by `blood-dev ci select-tests` and CI `scope`
 - `dual-accept-ratchet.tsv`, `folder-shape-ratchet.tsv`, `std-silent-clone-ratchet.tsv`, `symbol-ratchet.tsv` — pinned monotonic baseline tables
 - `bootstrap-members.txt` — expected compiler bootstrap package closure
 
@@ -36,4 +38,3 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 - `stage-compiler-share.sh` (`stage-compiler-share-test.sh`) — stage the `share/` directory and migration metadata for a compiler release
 - `check-packaged-std.sh`, `smoke-linux-compiler-release.sh`, `smoke-real-pkg.sh` (`smoke-real-pkg-test.sh`) — release and package smoke checks
 - `dev-x64-oracle.sh`, `query-arm64-test.sh` - development backend and incremental query oracles
-- `tls-audit-dump.sh` — dumps TLS audit artifacts

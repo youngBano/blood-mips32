@@ -187,7 +187,7 @@ test "rejects nonzero head.glyphDataFormat, hhea.metricDataFormat, and fmt 12/13
 test "selects cmap in descending effective priority and defers UVS to Unicode base" {
     // Reuse the 1064-byte fixture whose 5 overlapping unsorted fmt 12 subtables sum to exactly
     // 4256 == 4 * 1064 bytes (1000+960+920+880+496), followed by a valid 12-byte (3, 1) fmt 6.
-    // Retagging the 5 malformed records as lower-priority (0, 3) (prio 4 < 5) would exhaust the
+    // Retagging the 5 malformed records as lower-priority (0, 3) (prio 3 < 6) would exhaust the
     // entire base_budget in file order; descending priority charges only header + (3, 1).
     let ov = make_overlapping_fmt12_cmap(false)
     let k: u64 = 0
@@ -222,7 +222,7 @@ test "selects cmap in descending effective priority and defers UVS to Unicode ba
     sh.push_bytes(bad12.view_of()); sh.push_bytes(good12.view_of())
     assert cmap_work_used(sh.view_of()) == 28 + good12.len()
 
-    // (0, 4) fmt 12 (prio 9) beats (3, 10) fmt 13 (prio 8) in either file order.
+    // (0, 4) fmt 12 (prio 11) beats (3, 10) fmt 13 (prio 9) in either file order.
     let f13 = make_fmt13_sub([(0x41, 0x41, 4)])
     let f12 = fmt12_one(0x41, 5)
     for cm in [
@@ -243,10 +243,10 @@ test "selects cmap in descending effective priority and defers UVS to Unicode ba
     assert tie_face.glyph_id(0x41) == .Some(GlyphId.from_u16(2))
 
     let fall_same = cmap_records([
-        (3, 1, make_fmt12_unsorted_padded(40)),
+        (3, 1, make_fmt4_sub([0x42], [0x41], [0], [0], [])),
         (3, 1, make_fmt6_sub(0x41, [3])),
     ])
-    assert cmap_work_used(fall_same.view_of()) == 20 + 40 + 8 + 12
+    assert cmap_work_used(fall_same.view_of()) == 20 + 24 + 8 + 12
     let fs_raw = font_with_cmap(fall_same)
     let assert .Ok(fs_face) = try Face.from_bytes(fs_raw.view_of())
     assert fs_face.glyph_id(0x41) == .Some(GlyphId.from_u16(3))
@@ -409,6 +409,33 @@ test "selects name encodings strictly and validates v1 tags once with work charg
     assert ov_face.family_name() == .Some("Ok!!")
     assert ov_face.subfamily_name() == .Some("AAAAA")
     assert ov_face.full_name() is .None
+
+    // Padded storage (MAX_NAME_ASCII_SCAN_BYTES + 1 = 131_071 B) exercises the constant clamp arm:
+    // byte 65_533 is 0x80 so both 0..65_534 and 0..65_535 fail ASCII while 0..1 is "A".
+    // nid=1 spends 65_535 + 65_535 = 131_070 B and skips the trailing 1 B (1, 0, 1) record;
+    // nid=2 spends 131_070 B and still accepts a higher-priority (1, 0, 0) record;
+    // nid=4 spends 65_534 + 65_535 = 131_069 B and still accepts the trailing 1 B (1, 0, 1) record.
+    let cap_recs: [(u16, u16, u16, u16); 9] = [
+        (17, 1, 65_535, 0), (17, 1, 65_535, 0), (1, 1, 1, 0),
+        (17, 2, 65_535, 0), (17, 2, 65_535, 0), (0, 2, 1, 0),
+        (17, 4, 65_534, 0), (17, 4, 65_535, 0), (1, 4, 1, 0),
+    ]
+    let cap = Vec.new<u8>()
+    cap.push_u16_be(0)
+    cap.push_u16_be(cap_recs.len().to_u16())
+    cap.push_u16_be((6 + cap_recs.len() * 12).to_u16())
+    for (lid, nid, rlen, roff) in cap_recs {
+        cap.push_u16_be(1); cap.push_u16_be(0); cap.push_u16_be(lid)
+        cap.push_u16_be(nid); cap.push_u16_be(rlen); cap.push_u16_be(roff)
+    }
+    let storage = Vec.filled<u8>(MAX_NAME_ASCII_SCAN_BYTES + 1, 0x41u8)
+    storage[65_533] = 0x80u8
+    cap.push_bytes(storage.view_of())
+    let cap_raw = font_with_name(cap.view_of())
+    let assert .Ok(cap_face) = try Face.from_bytes(cap_raw.view_of())
+    assert cap_face.family_name() is .None
+    assert cap_face.subfamily_name() == .Some("A")
+    assert cap_face.full_name() == .Some("A")
 
     // Odd-length in-bounds v1 language-tag string causes the whole name table to be ignored.
     let odd_tag: Vec<u8> = [0x00, 0x65, 0x00]

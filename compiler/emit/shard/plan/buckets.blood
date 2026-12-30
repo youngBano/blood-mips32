@@ -42,7 +42,9 @@ priv fn emit_fn_shard_count(n: u64, purpose: blood.drive_core.EmitPurpose) -> u3
 /// `k * 4,000` line flips it, and every program past `64 * 4,000` weighted ops (the self-build is
 /// several times that) sits on the `128` cap, where no edit can move `k` at all.
 priv fn emit_release_shard_count(n: u64, total_wops: u64) -> u32 {
-    if n <= EMIT_FN_RELEASE_SINGLE_MAX_UNITS && total_wops <= EMIT_FN_RELEASE_SINGLE_MAX_WOPS { return 1u32 }
+    if n <= EMIT_FN_RELEASE_SINGLE_MAX_UNITS && total_wops <= EMIT_FN_RELEASE_SINGLE_MAX_WOPS {
+        return 1u32
+    }
     let k: u32 = 8u32
     while k < EMIT_FN_SHARD_COUNT && total_wops > k.to_u64() * EMIT_FN_RELEASE_WOPS_PER_SHARD { k = k * 2u32 }
     k
@@ -387,12 +389,17 @@ priv fn emit_fn_cut_pieces(n: u64, per: u64, b: u64, per_b: u64, w: u64, per_w: 
 /// Highest ancestor on `j`'s collapsed dominant-caller path inside the same bucket key whose
 /// accumulated cohort still fits one shard target, keeping small caller+helper cohorts together
 /// when a large namespace splits.
-priv fn emit_cohort_rep(units: [DirectFnUnit], eligible: std.BitSet, parent: Vec<u64>, keys: [u32], pn: Vec<u64>, pb: Vec<u64>, pw: Vec<u64>, j: u64, per: u64, mut path: Vec<u64>) -> u64 {
+priv fn emit_cohort_rep(
+    units: [DirectFnUnit], eligible: std.BitSet, parent: Vec<u64>, keys: [u32],
+    pn: Vec<u64>, pb: Vec<u64>, pw: Vec<u64>, j: u64, per: u64, mut path: Vec<u64>,
+) -> u64 {
     emit_parent_steps_into(units, eligible, parent, j, EMIT_FN_RELEASE_COLOCATE_HOPS, mut path)
     let chosen = j
     for u in path {
         if keys[u] != keys[j] { break }
-        if pn[u] <= per && pb[u] <= EMIT_FN_RELEASE_BYTES_PER_KEY && pw[u] <= EMIT_FN_RELEASE_WOPS_PER_SHARD {
+        if pn[u] <= per && pb[u] <= EMIT_FN_RELEASE_BYTES_PER_KEY
+            && pw[u] <= EMIT_FN_RELEASE_WOPS_PER_SHARD
+        {
             chosen = u
         } else {
             break
